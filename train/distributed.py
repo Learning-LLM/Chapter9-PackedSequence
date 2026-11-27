@@ -141,6 +141,27 @@ def all_reduce_mean(tensor: torch.Tensor, group: dist.ProcessGroup | None = None
     return tensor
 
 
+def verify_dataset_consistency(fingerprint: int, device: torch.device) -> None:
+    """Assert that every rank built the same dataset.
+
+    Nothing broadcasts the data: every rank tokenizes and packs the corpus
+    itself, then reads its batches by index. The ranks of a TP or CP group must
+    therefore hold identical rows, and the DP ranks identical rows in the same
+    order, or the sampler's shards stop being a partition. Packing must not
+    draw from a shared RNG for the same reason. Compared over the whole world
+    with one min/max all-reduce pair.
+    """
+    if not (dist.is_available() and dist.is_initialized()):
+        return
+    values = torch.tensor([fingerprint, -fingerprint], dtype=torch.int64, device=device)
+    dist.all_reduce(values, op=dist.ReduceOp.MAX)
+    if values[0].item() != fingerprint or -values[1].item() != fingerprint:
+        raise RuntimeError(
+            f"rank {dist.get_rank()}: the dataset differs across ranks "
+            f"(fingerprint {fingerprint:#x}, max {values[0].item():#x}, min {-values[1].item():#x})"
+        )
+
+
 def verify_parameter_consistency(model: torch.nn.Module, *, when: str = "initial") -> None:
     """Assert that params which *must* match across ranks actually do.
 

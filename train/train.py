@@ -48,6 +48,7 @@ from .distributed import (
     is_distributed,
     is_main_process,
     setup,
+    verify_dataset_consistency,
 )
 from .trainer import TrainArgs, train
 
@@ -60,6 +61,23 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--tokenizer-name", default="gpt2")
     parser.add_argument("--cache-dir", default=None)
     parser.add_argument("--seq-len", type=int, default=256)
+    parser.add_argument(
+        "--packed-sequences",
+        action="store_true",
+        help="Keep documents (corpus rows) independent inside a packed sequence: "
+        "attention, positions and targets stop at document boundaries "
+        "(Megatron's --reset-position-ids --reset-attention-mask --eod-mask-loss, "
+        "or --dataloader-inter-document-masking).",
+    )
+    parser.add_argument(
+        "--packed-seq-pad-multiple",
+        type=int,
+        default=None,
+        help="Pad every document to a multiple of this. Defaults to 2 x "
+        "--context-parallel-size (1 without CP), the per-document zigzag "
+        "split's divisibility rule; set it explicitly to compare runs at "
+        "different CP sizes on the same data.",
+    )
 
     parser.add_argument("--d-model", type=int, default=256)
     parser.add_argument("--num-heads", type=int, default=4)
@@ -425,6 +443,33 @@ def _check_context_parallel_args(args: argparse.Namespace) -> None:
         raise SystemExit("--context-parallel-size: " + "; ".join(problems))
 
 
+def _check_packed_sequence_args(args: argparse.Namespace) -> None:
+    """Resolve --packed-seq-pad-multiple and refuse what packing does not support."""
+    cp = args.context_parallel_size
+    if args.packed_seq_pad_multiple is None:
+        args.packed_seq_pad_multiple = 2 * cp if cp > 1 else 1
+    multiple = args.packed_seq_pad_multiple
+    problems = []
+    if multiple < 1:
+        problems.append("--packed-seq-pad-multiple must be at least 1")
+    elif args.seq_len % multiple != 0:
+        problems.append(f"--seq-len ({args.seq_len}) must be a multiple of --packed-seq-pad-multiple ({multiple})")
+    if cp > 1 and multiple % (2 * cp) != 0:
+        problems.append(
+            f"--packed-seq-pad-multiple ({multiple}) must be a multiple of 2 x CP ({2 * cp}): "
+            "every document is cut into 2 x CP chunks"
+        )
+    if args.pipeline_model_parallel_size > 1:
+        problems.append("pipeline parallelism is not supported")
+    if args.attention_backend == "sdpa" and args.dropout > 0:
+        problems.append(
+            "the fused varlen kernels run without dropout (needs --dropout 0, or "
+            "--attention-backend math)"
+        )
+    if problems:
+        raise SystemExit("--packed-sequences: " + "; ".join(problems))
+
+
 def main() -> None:
     args = parse_args()
 
@@ -473,6 +518,9 @@ def main() -> None:
     if args.context_parallel_size > 1:
         _check_context_parallel_args(args)
 
+    if args.packed_sequences:
+        _check_packed_sequence_args(args)
+
     if args.expert_model_parallel_size > 1:
         # GradScaler decides on this rank alone whether a step overflowed. Under
         # EP ranks hold different experts, so they could disagree and skip
@@ -518,13 +566,31 @@ def main() -> None:
             tokenizer_name=args.tokenizer_name,
             cache_dir=args.cache_dir,
             seq_len=args.seq_len,
+            packed_sequences=args.packed_sequences,
+            pad_multiple=args.packed_seq_pad_multiple or 1,
         )
         dataset = PackedTextDataset(data_args)
+        verify_dataset_consistency(dataset.fingerprint(), device)
         if is_main_process():
             print(
-                f"Dataset: {len(dataset):,} packed sequences "
+                f"Dataset: {len(dataset):,} {'packed' if dataset.packed else 'contiguous'} sequences "
                 f"of length {args.seq_len} (vocab={dataset.vocab_size})",
                 flush=True,
+            )
+            if dataset.packed:
+                stats = dataset.packing_stats()
+                print(
+                    f"Packing: {stats['documents']:,} documents, "
+                    f"{stats['parts_per_row_mean']:.2f} per row (max {stats['parts_per_row_max']}), "
+                    f"padded to multiples of {args.packed_seq_pad_multiple}: "
+                    f"{100 * stats['padding_fraction']:.2f}% padding, "
+                    f"{100 * stats['ignored_target_fraction']:.2f}% of targets ignored",
+                    flush=True,
+                )
+        if dataset.packed:
+            raise SystemExit(
+                "--packed-sequences: the dataset is built, but the model does not "
+                "consume packed batches yet (phase 2)"
             )
 
         config = TransformerConfig(
