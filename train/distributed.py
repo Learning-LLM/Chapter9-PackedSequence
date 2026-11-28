@@ -141,6 +141,28 @@ def all_reduce_mean(tensor: torch.Tensor, group: dist.ProcessGroup | None = None
     return tensor
 
 
+def count_global_targets(
+    labels: torch.Tensor, ignore_index: int
+) -> tuple[torch.Tensor, dist.Work | None]:
+    """The step's number of real targets over every replica (DP x CP), and its pending all-reduce.
+
+    The labels are known before the forward pass, so the all-reduce is issued
+    asynchronously here and overlaps the forward; wait on the returned work
+    before reading the count. ``wait()`` only makes the current stream wait,
+    so the host never blocks.
+    """
+    count = (labels != ignore_index).sum()
+    work = None
+    if dist.is_available() and dist.is_initialized():
+        group = (
+            mpu.get_data_parallel_group(with_context_parallel=True)
+            if mpu.model_parallel_is_initialized()
+            else None
+        )
+        work = dist.all_reduce(count, group=group, async_op=True)
+    return count, work
+
+
 def verify_dataset_consistency(fingerprint: int, device: torch.device) -> None:
     """Assert that every rank built the same dataset.
 

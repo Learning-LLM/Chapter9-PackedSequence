@@ -85,3 +85,12 @@ class RotaryEmbedding(nn.Module):
                 f"Sequence length {seq_len} exceeds max_seq_len {self.max_seq_len}"
             )
         return self.cos_cached[:seq_len], self.sin_cached[:seq_len]
+
+    def at(self, position_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """``(cos, sin)`` at per-token positions: ``(B, S)`` -> ``(B, 1, S, Dh)``.
+
+        For packed sequences, whose positions restart in every document. The
+        positions are not checked against ``max_seq_len``: that would read
+        them back to the host.
+        """
+        return self.cos_cached[position_ids].unsqueeze(1), self.sin_cached[position_ids].unsqueeze(1)

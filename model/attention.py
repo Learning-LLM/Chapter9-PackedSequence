@@ -12,9 +12,11 @@ from . import parallel_state as mpu
 from .context_parallel import gather_kv_from_context_parallel_region, ring_attention
 from .mappings import gather_from_sequence_parallel_region
 from .nvtx import nvtx_range
+from .packed_seq_params import PackedSeqParams
 from .random import tensor_model_parallel_rng
 from .rotary_embedding import apply_rotary_emb
 from .tp_layers import ColumnParallelLinear, RowParallelLinear
+from .varlen_attention import varlen_attention
 
 
 class MultiHeadAttention(nn.Module):
@@ -81,6 +83,7 @@ class MultiHeadAttention(nn.Module):
         cos: torch.Tensor,
         sin: torch.Tensor,
         attn_mask: torch.Tensor | None = None,
+        packed_seq_params: PackedSeqParams | None = None,
     ) -> torch.Tensor:
         """Self-attention on ``x`` of shape ``(batch, seq, d_model)`` or a sequence shard."""
         if self.sequence_parallel:
@@ -96,7 +99,7 @@ class MultiHeadAttention(nn.Module):
             q = apply_rotary_emb(q, cos, sin)
             k = apply_rotary_emb(k, cos, sin)
 
-        context = self._core_attention(q, k, v, attn_mask)
+        context = self._core_attention(q, k, v, attn_mask, packed_seq_params)
 
         with nvtx_range("out-proj"):
             out = self.out_proj(self._merge_heads(context))
@@ -111,6 +114,7 @@ class MultiHeadAttention(nn.Module):
         k: torch.Tensor,
         v: torch.Tensor,
         attn_mask: torch.Tensor | None,
+        packed_seq_params: PackedSeqParams | None = None,
     ) -> torch.Tensor:
         """``softmax(q kᵀ / √d_head + mask) v`` over this rank's heads.
 
@@ -128,8 +132,20 @@ class MultiHeadAttention(nn.Module):
         With the ``sdpa`` backend, ``attn_mask = None`` outside the ring means
         plain causal attention, which the fused kernels apply without a mask
         tensor.
+
+        With ``packed_seq_params`` the batch holds several documents per row.
+        The ``math`` path gets them as ``attn_mask`` (same document, causal);
+        ``sdpa`` runs the varlen kernels on the documents' boundaries instead.
         """
         scale = 1.0 / math.sqrt(self.d_head)
+        if packed_seq_params is not None and self.attention_backend == "sdpa":
+            if self.training and self.attn_dropout.p > 0:
+                raise NotImplementedError(
+                    "attention dropout on packed sequences needs attention_backend='math'"
+                )
+            with nvtx_range("varlen-attention"):
+                return varlen_attention(q, k, v, packed_seq_params, scale)
+
         if self.context_parallel_size > 1 and self.cp_comm_type == "p2p":
             with nvtx_range("cp-ring-attention"):
                 return ring_attention(q, k, v, scale, fused=self.attention_backend == "sdpa")

@@ -20,6 +20,7 @@ from .mappings import (
     scatter_to_sequence_parallel_region,
 )
 from .nvtx import nvtx_range
+from .packed_seq_params import PackedSeqParams
 from .rotary_embedding import RotaryEmbedding
 from .tp_layers import ColumnParallelLinear, SequenceParallelLayerNorm
 from .transformer_block import TransformerBlock
@@ -155,6 +156,7 @@ class Transformer(nn.Module):
         self,
         input_ids: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
+        packed_seq_params: PackedSeqParams | None = None,
     ) -> torch.Tensor:
         """Run this stage's slice of the model.
 
@@ -167,11 +169,20 @@ class Transformer(nn.Module):
         Under context parallelism ``input_ids`` is this CP rank's zigzag piece
         (see :func:`~model.context_parallel.get_batch_on_this_cp_rank`), and
         the logits returned are for those tokens only.
+
+        With ``packed_seq_params`` every row holds several documents, which
+        stay independent: RoPE rotates by the per-document ``position_ids``,
+        and attention stays inside each document.
         """
         batch, seq_len = input_ids.shape
         device = input_ids.device
         if self.context_parallel_size > 1 and attention_mask is not None:
             raise NotImplementedError("a padding attention_mask is not supported under context parallelism")
+        if packed_seq_params is not None:
+            if attention_mask is not None:
+                raise ValueError("packed sequences take no padding attention_mask")
+            if self.context_parallel_size > 1:
+                raise NotImplementedError("packed sequences are not supported under context parallelism yet")
 
         if self.pre_process:
             with nvtx_range("embedding"):
@@ -183,7 +194,15 @@ class Transformer(nn.Module):
             x = self.input_tensor
 
         with nvtx_range("rotary+mask"):
-            if self.context_parallel_size > 1:
+            if packed_seq_params is not None:
+                cos, sin = self.rotary.at(packed_seq_params.position_ids)
+                # None for sdpa: the varlen kernels take the boundaries instead.
+                attn_mask = None
+                if self.config.attention_backend == "math":
+                    visible = packed_seq_params.attention_mask()
+                    attn_mask = torch.zeros(visible.shape, device=device)
+                    attn_mask.masked_fill_(~visible, float("-inf"))
+            elif self.context_parallel_size > 1:
                 cos, sin, attn_mask = self._context_parallel_tables(
                     seq_len * self.context_parallel_size, device
                 )
@@ -205,7 +224,7 @@ class Transformer(nn.Module):
 
         for i, block in enumerate(self.blocks):
             with nvtx_range(f"layer {self.layer_offset + i}"):
-                x = block(x, cos=cos, sin=sin, attn_mask=attn_mask)
+                x = block(x, cos=cos, sin=sin, attn_mask=attn_mask, packed_seq_params=packed_seq_params)
 
         if not self.post_process:
             # Hand the hidden state to the next pipeline stage.

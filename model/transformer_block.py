@@ -10,6 +10,7 @@ from .config import TransformerConfig
 from .mlp import MLP
 from .moe import MoELayer
 from .nvtx import nvtx_range
+from .packed_seq_params import PackedSeqParams
 from .tp_layers import SequenceParallelLayerNorm
 
 
@@ -37,9 +38,12 @@ class TransformerBlock(nn.Module):
         cos: torch.Tensor,
         sin: torch.Tensor,
         attn_mask: torch.Tensor | None = None,
+        packed_seq_params: PackedSeqParams | None = None,
     ) -> torch.Tensor:
         with nvtx_range("attention"):
-            x = x + self.attn(self.norm1(x), cos=cos, sin=sin, attn_mask=attn_mask)
+            x = x + self.attn(
+                self.norm1(x), cos=cos, sin=sin, attn_mask=attn_mask, packed_seq_params=packed_seq_params
+            )
         with nvtx_range(self._mlp_nvtx_name):
             x = x + self.mlp(self.norm2(x))
         return x

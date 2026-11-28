@@ -14,6 +14,9 @@ step.
 * **CP** — the CP ranks of a DP replica load the *same* batch and each keeps
   its zigzag ``S / cp`` piece of the sequence. For the gradient they are
   replicas like the DP ranks, so gradients are averaged over DP × CP.
+* **Packed sequences** — each row holds several documents. The model gets their
+  boundaries as :class:`~model.packed_seq_params.PackedSeqParams`, and the loss
+  is the mean over every real target of the step (:func:`per_token_loss`).
 """
 
 from __future__ import annotations
@@ -31,13 +34,16 @@ from model import parallel_state as mpu
 from model.context_parallel import get_batch_on_this_cp_rank
 from model.moe import MoEAuxLossAutoScaler, collect_aux_losses_for_logging
 from model.nvtx import nvtx_range
+from model.packed_seq_params import PackedSeqParams
 from model.pipeline_parallel import forward_backward_pipelining_without_interleaving
 from model.transformer import Transformer
 
+from .dataset import IGNORE_INDEX
 from .distributed import (
     DEFAULT_GRAD_BUCKET_SIZE_MB,
     all_reduce_mean,
     clip_grad_norm,
+    count_global_targets,
     get_data_parallel_rank,
     get_data_parallel_world_size,
     get_expert_data_parallel_rank,
@@ -241,6 +247,28 @@ def _cross_entropy(logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
     return F.cross_entropy(logits.reshape(-1, logits.size(-1)), labels.reshape(-1))
 
 
+def cross_entropy_sum(logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+    """Summed over this rank's real targets; ``IGNORE_INDEX`` positions contribute nothing."""
+    return F.cross_entropy(
+        logits.reshape(-1, logits.size(-1)), labels.reshape(-1), ignore_index=IGNORE_INDEX, reduction="sum"
+    )
+
+
+def per_token_loss(loss_sum: torch.Tensor, num_targets: torch.Tensor) -> torch.Tensor:
+    """The loss to backpropagate for a mean over every real target of the step.
+
+    With masked targets the ranks hold different numbers of them, so the mean
+    of per-rank means is not the mean over targets. ``num_targets`` is the
+    global count (over DP x CP), and the factor ``dp · cp`` cancels the
+    gradient sync's division by the number of replicas, which leaves
+    ``(1 / N) · Σ ∇ CE`` over all ``N`` targets. Megatron reaches the same
+    gradient with ``--calculate-per-token-loss``: no division in the sync,
+    then every gradient scaled by ``1 / N`` in ``finalize_model_grads``.
+    """
+    replicas = get_data_parallel_world_size(with_context_parallel=True)
+    return loss_sum * (replicas / num_targets.clamp_min(1))
+
+
 def _build_loader(dataset, args, device, dp_rank, dp_world_size):
     sampler = (
         DistributedSampler(
@@ -347,10 +375,15 @@ def _train_single_stage(
     if save_this_rank:
         output_dir.mkdir(parents=True, exist_ok=True)
 
+    # Packed rows hold several documents and mask some targets: the model gets
+    # their boundaries, and the loss is a mean over real targets (per_token_loss).
+    packed = getattr(dataset, "packed", False)
+
     step = 0
     epoch = 0
     t0 = time.time()
     running_loss = torch.zeros((), device=device)
+    running_targets = torch.zeros((), device=device)
     running_aux = 0.0
     running_tokens = 0
 
@@ -389,7 +422,7 @@ def _train_single_stage(
         if sampler is not None:
             sampler.set_epoch(epoch)
         epoch += 1
-        for input_ids, labels in loader:
+        for batch in loader:
             if step >= args.num_steps:
                 break
 
@@ -400,8 +433,13 @@ def _train_single_stage(
             # checkpointing stay outside it to keep the step width honest.
             with nvtx_range(f"train-step {step + 1}"):
                 with nvtx_range("data-to-device"):
-                    input_ids = input_ids.to(device, non_blocking=True)
-                    labels = labels.to(device, non_blocking=True)
+                    input_ids = batch[0].to(device, non_blocking=True)
+                    labels = batch[1].to(device, non_blocking=True)
+                    packed_seq_params = None
+                    if packed:
+                        position_ids, cu_seqlens = (t.to(device, non_blocking=True) for t in batch[2:])
+                        packed_seq_params = PackedSeqParams(cu_seqlens, position_ids)
+                        num_targets, num_targets_work = count_global_targets(labels, IGNORE_INDEX)
                     # Under CP: this rank's zigzag S/cp tokens, (B, S) -> (B, S/cp).
                     input_ids = get_batch_on_this_cp_rank(input_ids)
                     labels = get_batch_on_this_cp_rank(labels)
@@ -428,8 +466,14 @@ def _train_single_stage(
                         ):
                             # input_ids: (B, S)  ->  logits: (B, S, V)
                             # B = batch size, S = seq_len, V = vocab_size
-                            logits = model(input_ids)
-                            loss = _cross_entropy(logits, labels)
+                            logits = model(input_ids, packed_seq_params=packed_seq_params)
+                            if packed:
+                                loss_sum = cross_entropy_sum(logits, labels)
+                                if num_targets_work is not None:
+                                    num_targets_work.wait()
+                                loss = per_token_loss(loss_sum, num_targets)
+                            else:
+                                loss = _cross_entropy(logits, labels)
 
                 # The MoE aux loss is not added to `loss`; its gradient is injected
                 # during backward by MoEAuxLossAutoScaler. The scale it injects must
@@ -492,17 +536,27 @@ def _train_single_stage(
             if aux_losses:
                 running_aux += torch.stack(aux_losses).mean().item()
 
-            running_loss += loss.detach() * labels.numel()
+            if packed:
+                running_loss += loss_sum.detach()
+                running_targets += (labels != IGNORE_INDEX).sum()
+            else:
+                running_loss += loss.detach() * labels.numel()
             running_tokens += labels.numel()
 
             if (step + 1) % args.log_every == 0:
                 # running_tokens counts this rank's tokens, its CP piece of each
                 # batch, so the global count is over every replica, DP x CP.
-                global_loss = all_reduce_mean(running_loss.clone())
+                # Packed or not, it counts every position processed.
                 global_tokens = running_tokens * get_data_parallel_world_size(
                     with_context_parallel=True
                 )
-                avg_loss = (global_loss / max(1, running_tokens)).item()
+                if packed:
+                    # The mean over every real target since the last log.
+                    totals = all_reduce_mean(torch.stack((running_loss, running_targets)))
+                    avg_loss = (totals[0] / totals[1].clamp_min(1)).item()
+                else:
+                    global_loss = all_reduce_mean(running_loss.clone())
+                    avg_loss = (global_loss / max(1, running_tokens)).item()
                 elapsed = time.time() - t0
                 tok_per_sec = global_tokens / max(elapsed, 1e-6)
                 aux_str = (
@@ -517,6 +571,7 @@ def _train_single_stage(
                     f"{tok_per_sec:,.0f} tok/s (global, {_parallel_layout()})"
                 )
                 running_loss.zero_()
+                running_targets.zero_()
                 running_aux = 0.0
                 running_tokens = 0
                 t0 = time.time()

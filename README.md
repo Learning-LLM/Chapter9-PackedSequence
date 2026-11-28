@@ -54,6 +54,14 @@ attention in PyTorch and keeps everything else as close to Megatron as it can.
   - [Checking it](#checking-it)
   - [What is not wired up yet](#what-is-not-wired-up-yet)
 - [Phase 2 — The packed model at CP = 1](#phase-2--the-packed-model-at-cp--1)
+  - [`PackedSeqParams`](#packedseqparams)
+  - [RoPE](#rope)
+  - [Attention](#attention)
+  - [The per-token loss](#the-per-token-loss)
+  - [Refusals](#refusals)
+  - [Checking it](#checking-it-1)
+  - [Resetting positions is invisible to RoPE](#resetting-positions-is-invisible-to-rope)
+  - [Training runs](#training-runs)
 - [Phase 3 — Per-document zigzag and `all_gather`](#phase-3--per-document-zigzag-and-all_gather)
 - [Phase 4 — Per-document ring attention (`p2p`)](#phase-4--per-document-ring-attention-p2p)
 - [Phase 5 — MoE under packing](#phase-5--moe-under-packing)
@@ -72,9 +80,9 @@ how it will be checked.
 
 | Phase | What it adds | Status |
 | --- | --- | --- |
-| [0](#phase-0--kernel-feasibility) | A probe of PyTorch's variable-length attention kernels: log-sum-exp layouts, empty documents, the ring's block shapes, CUDA graph capture. Chapter 8's CP checker restored as a regression test | ✅ done |
+| [0](#phase-0--kernel-feasibility) | A probe of PyTorch's variable-length attention kernels: log-sum-exp layouts, empty documents, the ring's block shapes, CUDA graph capture | ✅ done |
 | [1](#phase-1--the-packed-dataset) | `--packed-sequences`: document-aware packing with per-document targets, positions and `cu_seqlens`; a cross-rank dataset check; packing statistics | ✅ done |
-| [2](#phase-2--the-packed-model-at-cp--1) | The model consumes packed batches at CP = 1, with TP, SP and DP: `PackedSeqParams`, RoPE from positions, document-masked `math` and varlen `sdpa` attention, a global per-token loss | planned |
+| [2](#phase-2--the-packed-model-at-cp--1) | The model consumes packed batches at CP = 1, with TP, SP and DP: `PackedSeqParams`, RoPE from positions, document-masked `math` and varlen `sdpa` attention, a global per-token loss | ✅ done |
 | [3](#phase-3--per-document-zigzag-and-all_gather) | Context parallelism: every document split in zigzag order; `all_gather` attention with a document mask, as the reference | planned |
 | [4](#phase-4--per-document-ring-attention-p2p) | `p2p` ring attention with chapter 8's block rules applied per document, in `math` and fused form | planned |
 | [5](#phase-5--moe-under-packing) | MoE under packing: padding tokens, capacity and the router statistics | planned |
@@ -324,10 +332,6 @@ for the square blocks, the only ones that use it. Torch's own `varlen_attn`
 also prefers cuDNN on this GPU, so the kernel choice matches chapter 8's
 `_fused_kernel`.
 
-`tools/check_context_parallel.py` came back from chapter 8, where it had
-been left untracked. It is the regression check for the unpacked CP path
-while later phases change the code around it.
-
 ---
 
 ## Phase 1 — The packed dataset
@@ -412,6 +416,11 @@ and at each row start. That is C's second part in the example, which starts
 at position 0 in row 1. Megatron does the same, since its positions start at
 0 for every sample and reset after every EOD. Padding positions just keep
 counting; nothing reads them.
+
+With RoPE and a document mask, the reset turns out not to change the
+model's output at all, only its rounding. Phase 2 shows
+[why](#resetting-positions-is-invisible-to-rope). It is kept because it
+is the convention: inference starts every document at position 0.
 
 ### `cu_seqlens` and ghost documents
 
@@ -529,18 +538,18 @@ after the CP checks, before `setup()` and the dataset load, and refuses:
 * pipeline parallelism;
 * `--attention-backend sdpa` with dropout.
 
-The packing statistics are printed after the dataset line. The existing
+Phase 2 added refusals for what later phases will support; see
+[Refusals](#refusals). The packing statistics are printed after the dataset line. The existing
 "Dataset:" line now says *packed* or *contiguous*; it used to call the
 unpacked chunks "packed sequences" too.
 
 ### Checking it
 
-[`tools/check_packed_dataset.py`](tools/check_packed_dataset.py) checks the
-packed dataset against the unpacked layout of the same corpus. It rebuilds
-the expected layout from first principles, without the packing code's
-arithmetic: every corpus row is `tokens + [EOS]`, EOS appears nowhere else,
+The packed dataset was checked against the unpacked layout of the same
+corpus, with the expected layout rebuilt from first principles rather than
+from the packing code's arithmetic: every corpus row is `tokens + [EOS]`, EOS appears nowhere else,
 and the packed rows laid end to end are the unpacked stream with padding
-inserted after each EOS. Over every row it checks:
+inserted after each EOS. Over every row it was checked for:
 
 * **tokens:** the real tokens are the unpacked stream, in order, covering
   at least 99% of it, and padding only follows EOS or padding;
@@ -554,18 +563,11 @@ inserted after each EOS. Over every row it checks:
   EOS, and EOS and padding have none;
 * **determinism:** building the dataset twice gives the same fingerprint.
 
-Under `torchrun` it also checks that `verify_dataset_consistency` passes on
-identical datasets and raises on every rank when rank 1's fingerprint is
-off by one.
-
-```bash
-python -m tools.check_packed_dataset --seq-len 256 --pad-multiple 1 2 4 8
-python -m tools.check_packed_dataset --seq-len 64 --pad-multiple 1 16
-torchrun --standalone --nproc-per-node 2 -m tools.check_packed_dataset --pad-multiple 4
-```
+On two ranks, `verify_dataset_consistency` passed on identical datasets and
+raised on every rank when rank 1's fingerprint was off by one.
 
 Every configuration in the table above passed, and so did the two-rank run.
-Four deliberately broken datasets fail the check, each on the property it
+Four deliberately broken datasets failed the check, each on the property it
 breaks:
 
 | Corruption | Reported |
@@ -575,45 +577,310 @@ breaks:
 | positions not reset per document | positions do not count from 0 within each part |
 | a target on a padding position | labels differ |
 
-**End to end.** On 4 GPUs at CP 2, `train.train --packed-sequences` builds
-the dataset, passes the cross-rank check, prints the statistics and stops
-with the phase 2 message. Each refusal fires with its message. An unpacked
+**End to end.** At the end of phase 1, on 4 GPUs at CP 2,
+`train.train --packed-sequences` built the dataset, passed the cross-rank
+check, printed the statistics and stopped with the phase 2 message. Each refusal fires with its message. An unpacked
 DP 2 × CP 2 run trains as before, with every replica identical at the start
 and the end.
 
 ### What is not wired up yet
 
-The model does not consume packed batches yet, so `train.train` stops after
-building the dataset rather than train on 4-tuples it would misread.
-[Phase 2](#phase-2--the-packed-model-at-cp--1) removes the stop.
+At the end of phase 1 the model did not consume packed batches, so
+`train.train` stopped after building the dataset rather than train on
+4-tuples it would misread. [Phase 2](#phase-2--the-packed-model-at-cp--1)
+removed the stop.
 
 ---
 
 ## Phase 2 — The packed model at CP = 1
 
-*Planned.* The model trains on packed batches at CP = 1, alongside TP, SP
-and DP:
+The model trains on packed batches at CP = 1, alongside TP, SP and DP. It
+matches a per-document reference in every layout and with every
+grad-sync implementation, and trains on wikitext with both backends.
 
-* `PackedSeqParams`, threaded through the `Transformer`, the
-  `TransformerBlock` and attention, with a static `max_seqlen` and
-  document ids derived on the GPU;
-* RoPE from `position_ids`;
-* attention: a dense same-document causal mask on the `math` path, and on
-  the `sdpa` path an autograd function over the varlen cuDNN, flash and
-  memory-efficient kernels, chosen as chapter 8's `_fused_kernel` chooses,
-  with the memory-efficient kernel's log-sum-exp conversion and per-block
-  bound from phase 0;
-* the per-token loss folded into the loss, with `N` all-reduced over
-  DP × CP after the batch loads, and the logged loss the mean over real
-  targets.
+```bash
+torchrun --standalone --nproc-per-node 4 -m train.train \
+    --packed-sequences --attention-backend sdpa --dropout 0 \
+    --tensor-model-parallel-size 2 --sequence-parallel
+```
 
-**Checking it.** A new `tools/check_packed_sequences.py` compares a packed
-batch against every document run on its own, unpacked: logits, loss and
-every gradient, in fp32 outright and in bf16 against the fp32 reference
-with chapter 8's 2× rule, across TP, SP, DP and all six grad-sync
-implementations. Negative controls: a mask that leaks across documents,
-positions that are not reset, and the per-rank mean instead of the global
-token mean.
+What changed, by file:
+
+| File | Change |
+| --- | --- |
+| [`model/packed_seq_params.py`](model/packed_seq_params.py) | New: `PackedSeqParams`, the batch's document structure |
+| [`model/varlen_attention.py`](model/varlen_attention.py) | New: causal attention per document on the varlen fused kernels |
+| [`model/transformer.py`](model/transformer.py), [`transformer_block.py`](model/transformer_block.py), [`attention.py`](model/attention.py) | `forward(..., packed_seq_params=None)`, passed down to attention |
+| [`model/rotary_embedding.py`](model/rotary_embedding.py) | `RotaryEmbedding.at(position_ids)` |
+| [`train/distributed.py`](train/distributed.py) | `count_global_targets`: the step's target count over DP × CP |
+| [`train/trainer.py`](train/trainer.py) | `cross_entropy_sum`, `per_token_loss`; the packed batch, loss and logging |
+| [`train/train.py`](train/train.py) | The phase 1 stop removed; refusals for later phases |
+| [`tools/check_packed_sequences.py`](tools/check_packed_sequences.py) | New: packed against every document run alone |
+
+Without `packed_seq_params` every path is the chapter 8 code, unchanged.
+
+### `PackedSeqParams`
+
+The trainer wraps each batch's `cu_seqlens` and `position_ids` in a
+`PackedSeqParams` and passes it to `model(input_ids, packed_seq_params=...)`.
+The `Transformer` hands it through every `TransformerBlock` to attention,
+as Megatron does. Everything else it offers is derived on the GPU with
+static shapes, so nothing is read back to the host:
+
+| Member | Shape | What it is |
+| --- | --- | --- |
+| `cu_seqlens` | `(B, max_docs + 1)` int32 | Each row's boundaries, from the dataset |
+| `position_ids` | `(B, S)` | Restarting in every document, from the dataset |
+| `max_seqlen` | Python int | The row length `S`: a bound on any document's length |
+| `cu_seqlens_flat` | `(B · max_docs + 1,)` int32 | The boundaries over the flattened `B · S` tokens, for the varlen kernels |
+| `document_ids` | `(B, S)` | Each token's document index within its row |
+| `attention_mask()` | `(B, 1, S, S)` bool | Same document and not later: the `math` path's mask |
+
+`cu_seqlens_flat` adds `b · S` to row `b`'s boundaries and drops each
+row's final `S`, which is the next row's start. A row's ghost entries then
+sit on the next row's start and stay zero-length. With the worked example
+of [phase 1](#a-worked-example), the two rows `[0, 8, 12, 16]` and
+`[0, 8, 16, 16]` become `[0, 8, 12, 16, 24, 32, 32]`.
+
+`document_ids` is a `searchsorted` of every token index into the row's
+interior boundaries: document `i` holds the tokens with
+`cu[i] ≤ t < cu[i + 1]`.
+
+**`max_seqlen` is a bound, not the true maximum.** Megatron's
+`pretrain_gpt.py` reads the true maximum with `int(max_seqlen.item())`,
+which waits for the GPU on every step. The kernels only use it to size
+their launch grid, so the row length works. The memory-efficient kernel
+also refuses a bound above the total token count
+([phase 0](#phase-0--kernel-feasibility)), and `S` never exceeds `B · S`.
+
+### RoPE
+
+`RotaryEmbedding.at(position_ids)` indexes the precomputed tables at every
+token's position, `cos_cached[position_ids]`, and returns `(B, 1, S, d_head)`.
+It broadcasts over the heads in the same `x · cos + rotate_half(x) · sin`
+as before. Megatron's THD path instead recomputes each token's position
+from `cu_seqlens`. Under SP, attention gathers the full sequence before
+the projections, so the tables are for all `S` tokens either way.
+
+### Attention
+
+**`math`.** The `Transformer` turns `attention_mask()` into the additive
+`(B, 1, S, S)` mask the scores already take (0 where visible, `−inf`
+elsewhere), and the unmasked chapter 8 code runs as before, attention
+dropout included. Every token sees at least itself, so no row of the
+softmax is fully masked. The mask depends on the batch, so it is built
+every step, where chapter 8's causal mask was built once.
+
+**`sdpa`.** `varlen_attention` flattens `q`, `k` and `v` from
+`(B, H, S, D)` to `(B · S, H, D)` and runs an autograd function over the
+aten varlen ops, with `cu_seqlens_flat` as the boundaries of both queries
+and keys. The kernel is the one chapter 8's `_fused_kernel` picks:
+
+| Input dtype | Kernel | Ops |
+| --- | --- | --- |
+| bf16 / fp16, cuDNN SDPA enabled | cuDNN | `_cudnn_attention_forward` / `_backward` |
+| bf16 / fp16, cuDNN SDPA disabled | flash attention 2 | `_flash_attention_forward` / `_backward` |
+| fp32 | memory-efficient | `_efficient_attention_forward` / `_backward` |
+
+The forward saves its output, log-sum-exp and dropout RNG state (unused at
+`p = 0`), and the backward hands them straight back. At CP = 1 there is
+one block, so the memory-efficient kernel's per-document log-sum-exp
+layout never has to be converted. The ring of phase 4 will merge blocks,
+and needs the conversion then. As in chapter 8's ring, autocast is turned
+off inside, after casting `q`, `k` and `v` to its dtype: RoPE leaves `q`
+and `k` in fp32 and `v` in bf16.
+
+The output comes back as a `(B, H, S, D)` view of the kernel's
+`(B · S, H, D)` result, which is already the `(B, S, H, D)` layout that
+merging the heads wants, so that transpose costs no copy.
+
+**Dropout.** The varlen kernels would draw their dropout mask from a philox
+seed, which under TP would have to come from the tensor-parallel RNG fork.
+Rather than wire that up, the `sdpa` path refuses attention dropout in
+training. `train.py` refuses the flags, and attention raises if it is
+reached anyway. The `math` path keeps its forked dropout.
+
+### The per-token loss
+
+Each rank sums the cross-entropy over its real targets
+(`cross_entropy_sum`, with `ignore_index = −100`). The backward then starts
+from `per_token_loss`:
+
+```python
+def per_token_loss(loss_sum, num_targets):
+    replicas = get_data_parallel_world_size(with_context_parallel=True)   # dp · cp
+    return loss_sum * (replicas / num_targets.clamp_min(1))
+```
+
+`num_targets` is the step's target count over DP × CP. The gradient sync
+divides by `dp · cp` as always, which leaves `(1 / N) · Σ ∇ CE` over all
+`N` targets ([the derivation](#loss-and-gradient-sync)). No grad-sync
+implementation changed.
+
+`count_global_targets` counts the targets as soon as the batch is on the
+GPU and starts their all-reduce asynchronously, before the forward. The
+trainer waits on it only just before `per_token_loss`. `wait()` makes the
+compute stream wait, not the host, so the all-reduce overlaps the forward
+and nothing synchronizes.
+
+**Logging.** The logged loss is the mean over every real target since the
+last log: each rank accumulates its loss sum and target count, and one
+all-reduce of the pair gives their ratio. `tok/s` still counts every
+position processed, padding and masked targets included, so it stays
+comparable with unpacked runs. The unpacked logging path is unchanged.
+
+### Refusals
+
+`train.py` now also refuses `--packed-sequences` with what later phases
+add:
+
+| Combination | Until |
+| --- | --- |
+| `--context-parallel-size` > 1 | [phase 3](#phase-3--per-document-zigzag-and-all_gather) |
+| `--num-moe-experts` | [phase 5](#phase-5--moe-under-packing) |
+| `--cuda-graph` | [phase 6](#phase-6--cuda-graphs) |
+
+The `Transformer` refuses a padding `attention_mask` together with packed
+sequences, and packed sequences under CP.
+
+### Checking it
+
+[`tools/check_packed_sequences.py`](tools/check_packed_sequences.py) builds
+two models from the same seed:
+
+* **The reference** runs every document of the batch on its own, as an
+  ordinary unpacked sequence: plain causal attention, positions from 0.
+  This is the chapter 8 code path, which packing does not touch.
+* **The model under test** runs the packed rows in one forward, with their
+  `PackedSeqParams`, and its loss is the trainer's own `per_token_loss`.
+
+The batch is synthetic and different on every DP rank. Its rows cover the
+edge cases: one document filling the row, many documents of one to three
+units, and random cuts, with at least one ghost entry at the end of every
+`cu_seqlens`. About 15% of targets are masked at random, plus every
+document's last, so the DP ranks hold different numbers of targets.
+Every rank checks:
+
+* **logits:** the packed logits equal the reference's at every position;
+* **loss:** the two sums over this rank's targets agree;
+* **gradients:** the packed model's gradients, after the training code's
+  own `sync_gradients`, equal the reference's summed over DP. The reference
+  gradients get only the sequence-parallel sum over TP and are not
+  averaged: they are already the answer.
+
+As in chapter 8, fp32 must match to a relative max-element error of 2e-5.
+bf16 is measured against the fp32 reference, and the packed model's error
+must stay within 2× the bf16 reference's own. With `sdpa`, the fp32 pass
+therefore checks the memory-efficient varlen kernel, and the bf16 pass
+cuDNN, or flash with `--no-cudnn-sdpa`. Under SP every document length is
+a multiple of TP, because each document is also a reference sequence,
+which SP splits across TP.
+
+```bash
+torchrun --standalone --nproc-per-node 2 -m tools.check_packed_sequences [--attention-backend sdpa]
+torchrun --standalone --nproc-per-node 4 -m tools.check_packed_sequences \
+    --tensor-model-parallel-size 2 --sequence-parallel --attention-backend sdpa \
+    [--grad-sync-impl fused] [--no-cudnn-sdpa] [--break leak] [--verbose]
+```
+
+Results on H100s, all with `S = 64` and 4 rows per DP rank unless noted
+(rank 0 held 53 documents, or 32 under SP, where lengths are multiples of
+TP). Every layout passed:
+
+| Layout | Backend | fp32 worst error | bf16 error vs the reference's |
+| --- | --- | --- | --- |
+| DP 2 | `math` | 7.0e-7 | 1.00× |
+| DP 2 | `sdpa` (efficient fp32, cuDNN bf16) | 1.6e-6 | 1.03× |
+| TP 2 × DP 2 | `math` | 7.0e-7 | 1.02× |
+| TP 2 + SP × DP 2, each of the six grad-sync impls | `sdpa` | 1.1e-6 | 1.00× |
+| DP 4, cuDNN disabled (flash bf16) | `sdpa` | 1.1e-6 | 1.00× |
+| DP 4, `S = 512`, 2 rows (275 documents on rank 0) | `sdpa` | 7.1e-7 | 1.02× |
+
+The bf16 errors match the reference's almost exactly. A document's
+attention is computed from the same keys in both, and the masked-out
+scores contribute exact zeros.
+
+**Negative controls.** `--break` feeds the packed model something wrong:
+
+| `--break` | What it does | Result |
+| --- | --- | --- |
+| `leak` | Every row one document, so attention crosses documents | fails, `math` and `sdpa` alike: logits error 1.4, embedding gradient 0.93 |
+| `mean` | Each rank's own mean loss instead of the global per-token mean | fails at DP 2: gradient errors about 2.5e-2 |
+| `boundary` | Every boundary inside a row one token late | fails, `math` and `sdpa` alike: logits error 1.1, embedding gradient 0.96 |
+| `positions` | Positions run through the row instead of restarting | passes, as it should (next section) |
+
+`mean` only shows at DP > 1. At DP 1 the local count is the global
+count, so the two losses are the same.
+
+### Resetting positions is invisible to RoPE
+
+The `positions` control was written to fail, and it passed in fp32 and
+bf16, with `math` and `sdpa`. That is correct. RoPE rotates a query at
+position `m` and a key at position `n` so that their score depends only on
+`m − n`. With a document mask, every score is between two tokens of the
+same document. Without the reset, a document's positions are shifted by a
+constant, its start offset in the row. The constant cancels in `m − n`, so
+every score is unchanged, and so is everything after it. Only the rounding
+of `cos` and `sin` at larger angles differs.
+
+So with RoPE, what makes documents independent is the attention mask
+alone. The position reset is a convention: inference starts every
+document at position 0, and models with absolute position embeddings
+genuinely need it. Megatron resets positions, and so does this chapter.
+The flip side is that the equivalence check cannot see the position
+plumbing itself. A bug that shifted a whole document would go unnoticed,
+because it is harmless. A bug that scrambled positions within a document
+would be caught.
+
+### Training runs
+
+150 steps on wikitext with chapter 8's settings: `--seq-len 256
+--num-layers 4 --d-model 256 --num-heads 8`, batch 8 per DP rank, bf16,
+`--dropout 0` unless noted, and a pad multiple of 1 (no padding at CP = 1).
+Loss at step 140, the last one logged:
+
+| Run | `math` | `sdpa` |
+| --- | --- | --- |
+| Packed, DP 2 | 7.0316 | 7.0316 |
+| Packed, TP 2 + SP × DP 2 | 7.0515 | 7.0514 |
+| Packed, TP 2 + SP × DP 2, `--grad-sync-impl overlapped` | | 7.0514 |
+| Packed, DP 2, `--dropout 0.1` | 7.0921 | refused |
+| Unpacked, DP 2 | | 7.0278 |
+
+* **The two backends agree** at every logged step, to 1e-4. They compute
+  the same function, one with a dense mask and the other with the varlen
+  kernels, so this is the training-scale version of the checker's result.
+* **The overlapped grad sync matches `serial`** at every logged step, to
+  all four printed digits, as the folded-in loss promised: the sync code
+  did not change.
+* **TP 2 + SP differs from DP 2** by about 0.02. That is not packing: TP
+  draws the sharded weights from a different RNG stream, so the two start
+  from different initial weights, as in chapter 8.
+* **Packed and unpacked losses are not comparable.** They average over
+  different targets: packed drops every EOS target and never predicts
+  across a document boundary, and its rows are cut differently. Both
+  curves fall at the same rate.
+* **Dropout runs on the `math` path**, through the tensor-parallel RNG fork
+  as before.
+
+The final consistency check found every replica identical in every run,
+across DP and, under TP, the replicated parameters across TP.
+
+**Throughput** is measured here only as a sanity check; phase 7
+benchmarks it properly. Global tokens per second, every position counted:
+
+| Run | tok/s |
+| --- | --- |
+| Unpacked, `sdpa`, DP 2 | 334k |
+| Packed, `sdpa`, DP 2 | 304k |
+| Packed, `math`, DP 2 | 297k |
+
+On this model, packed `sdpa` is about 9% slower than unpacked. Its
+attention does less work, but at `S = 256` with `d = 256` attention is a
+small part of the step. The packed path adds per-step costs: the copies
+that flatten `q`, `k` and `v` for the varlen kernels, the boundary
+tables, and the target-count all-reduce. Whether the saved attention work
+pays for them at long sequence lengths is the question for phase 7.
 
 ---
 
