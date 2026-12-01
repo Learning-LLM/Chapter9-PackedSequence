@@ -461,8 +461,6 @@ def _check_packed_sequence_args(args: argparse.Namespace) -> None:
         )
     if args.pipeline_model_parallel_size > 1:
         problems.append("pipeline parallelism is not supported")
-    if cp > 1 and args.cp_comm_type != "all_gather":
-        problems.append("context parallelism needs --cp-comm-type all_gather (the p2p ring is not supported yet)")
     if args.num_moe_experts is not None:
         problems.append("MoE is not supported yet")
     if args.cuda_graph:

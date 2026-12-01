@@ -71,6 +71,12 @@ attention in PyTorch and keeps everything else as close to Megatron as it can.
   - [Checking it](#checking-it-2)
   - [Training runs](#training-runs-1)
 - [Phase 4 — Per-document ring attention (`p2p`)](#phase-4--per-document-ring-attention-p2p)
+  - [The three blocks, per document](#the-three-blocks-per-document)
+  - [Half-blocks as gathers](#half-blocks-as-gathers)
+  - [The `math` ring](#the-math-ring)
+  - [The fused ring](#the-fused-ring)
+  - [Checking it](#checking-it-3)
+  - [Training runs](#training-runs-2)
 - [Phase 5 — MoE under packing](#phase-5--moe-under-packing)
 - [Phase 6 — CUDA graphs](#phase-6--cuda-graphs)
 - [Phase 7 — Benchmarks](#phase-7--benchmarks)
@@ -91,7 +97,7 @@ how it will be checked.
 | [1](#phase-1--the-packed-dataset) | `--packed-sequences`: document-aware packing with per-document targets, positions and `cu_seqlens`; a cross-rank dataset check; packing statistics | ✅ done |
 | [2](#phase-2--the-packed-model-at-cp--1) | The model consumes packed batches at CP = 1, with TP, SP and DP: `PackedSeqParams`, RoPE from positions, document-masked `math` and varlen `sdpa` attention, a global per-token loss | ✅ done |
 | [3](#phase-3--per-document-zigzag-and-all_gather) | Context parallelism: every document split in zigzag order; `all_gather` attention with a document mask, as the reference | ✅ done |
-| [4](#phase-4--per-document-ring-attention-p2p) | `p2p` ring attention with chapter 8's block rules applied per document, in `math` and fused form | planned |
+| [4](#phase-4--per-document-ring-attention-p2p) | `p2p` ring attention with chapter 8's block rules applied per document, in `math` and fused form | ✅ done |
 | [5](#phase-5--moe-under-packing) | MoE under packing: padding tokens, capacity and the router statistics | planned |
 | [6](#phase-6--cuda-graphs) | `--cuda-graph` with packed inputs | planned |
 | [7](#phase-7--benchmarks) | Packed against unpacked: attention work saved, throughput, long sequences with many documents | planned |
@@ -1025,7 +1031,7 @@ DP × CP. The logged loss is the same ratio of sums, over DP × CP.
 
 `--packed-sequences` with `--context-parallel-size` > 1 now needs
 `--cp-comm-type all_gather`. The default, `p2p`, is refused until
-[phase 4](#phase-4--per-document-ring-attention-p2p):
+[phase 4](#phase-4--per-document-ring-attention-p2p), which lifts it:
 
 ```
 --packed-sequences: context parallelism needs --cp-comm-type all_gather (the p2p ring is not supported yet)
@@ -1144,17 +1150,234 @@ GPU, which phase 7 measures.
 
 ## Phase 4 — Per-document ring attention (`p2p`)
 
-*Planned.* The ring of chapter 8 with its three block rules applied per
-document: the own block is causal within each document's local chunks; a
-lower rank's block contributes the early half of each of its documents; a
-higher rank's block is seen by the late half of each of this rank's
-documents. The half-blocks are gathers with precomputed indices, and the
-output and gradient merges scatter back with `index_copy_` and `index_add_`.
-Both the `math` block kernel and the fused varlen blocks.
+Packed sequences now train under chapter 8's `p2p` ring, the default
+`--cp-comm-type`, on both backends and alongside TP, SP and DP. Each ring
+step applies chapter 8's block rule to every document at once. The packed
+model matches the per-document reference at CP 2 and CP 4, and a ring run
+trains on the same curve as `all_gather` and CP 1, to 1e-4.
 
-**Checking it.** Against `all_gather`, with negative controls: whole-row
-halves instead of per-document halves, and a ghost document handled as a
-real one.
+```bash
+torchrun --standalone --nproc-per-node 4 -m train.train \
+    --packed-sequences --dropout 0 --context-parallel-size 2 [--attention-backend sdpa]
+```
+
+What changed, by file:
+
+| File | Change |
+| --- | --- |
+| [`model/packed_ring_attention.py`](model/packed_ring_attention.py) | New: the per-document ring, a `math` and a fused (varlen) autograd function |
+| [`model/packed_seq_params.py`](model/packed_seq_params.py) | The ring's tables: local document ids, half-block indices, halved boundaries, the `math` blocks' masks |
+| [`model/attention.py`](model/attention.py), [`transformer.py`](model/transformer.py) | Packed batches under `p2p` go to the packed ring, with no mask from the `Transformer` |
+| [`train/train.py`](train/train.py) | The `p2p` refusal removed |
+| [`tools/check_packed_sequences.py`](tools/check_packed_sequences.py) | The `halves` control; a NaN error now fails |
+| [`tools/check_context_parallel.py`](tools/check_context_parallel.py) | A NaN error now fails |
+
+The unpacked ring is chapter 8's, unchanged; the packed ring reuses its
+transport (`_Ring`), its `math` block kernels and its log-sum-exp merge.
+
+### The three blocks, per document
+
+At ring step `i`, rank `r` holds the K/V block of rank
+`src = (r − i) mod cp`. In chapter 8 the zigzag layout fixes which part of
+that block `r`'s queries may see. Under the per-document split of
+[phase 3](#the-per-document-split), every rank's local boundaries are the
+same, `cu / cp`, so the block lines up document by document with `r`'s own
+tokens, and the same rule holds inside every document:
+
+| Block | Chapter 8 (one sequence) | Packed (every document) |
+| --- | --- | --- |
+| `src == r` (diagonal) | every query × every key, causal | causal inside each document of the local boundaries |
+| `src < r` (early keys) | every query × the block's early half | every query × the early half of each of the block's documents |
+| `src > r` (late queries) | `r`'s late half × every key | the late half of each of `r`'s documents × every key |
+
+Within a document the argument is chapter 8's: `src`'s early chunk comes
+before `r`'s early chunk when `src < r`, and its late chunk after `r`'s
+late chunk. When `src > r`, both of `src`'s chunks lie between `r`'s two.
+Every query of a block has at least one key, so no softmax row is empty.
+
+With the row `[0, 8, 12, 16]` of phase 3 at CP 2, rank 0 holds row
+indices `0 1 6 7 | 8 11 | 12 15` and rank 1 holds `2 3 4 5 | 9 10 | 13 14`.
+At step 1:
+
+* **rank 0** gets rank 1's block (`src > r`): its late halves, row indices
+  `6 7 | 11 | 15`, see all of rank 1's tokens of the same document. Its
+  early halves, `0 1 | 8 | 12`, see none of them.
+* **rank 1** gets rank 0's block (`src < r`): all its queries see rank 0's
+  early halves, `0 1 | 8 | 12`, of the same document, and none of
+  `6 7 | 11 | 15`.
+
+### Half-blocks as gathers
+
+Each half-block is the early or late half of **every** document, which in
+a row are not contiguous: rank 0's early halves above sit at local
+positions `0 1 | 4 | 6`, the late halves at `2 3 | 5 | 7`. Megatron reads
+them with TE's `thd_read_half_tensor`. Here
+`PackedSeqParams.half_indices` holds them as index tensors, built on the
+GPU from the local boundaries with a `searchsorted`:
+
+| Member | Shape | What it is |
+| --- | --- | --- |
+| `local_document_ids` | `(B, S/cp)` | The document of each local token |
+| `half_indices` | 3 × `(B, S/(2cp))` | Local positions of each document's early and late halves, and their documents |
+| `half_indices_flat` | 2 × `(B · S/(2cp),)` | The same over the flattened tokens, for the varlen kernels |
+| `cu_seqlens_half_flat` | `(B · max_docs + 1,)` | The half-blocks' boundaries: `cu_seqlens_flat // 2` |
+| `ring_masks()` | 3 bool masks | The `math` blocks' masks, `True` where attention is not allowed |
+
+Every document's local share is an even number of tokens (its length is a
+multiple of `2·cp`), so a half-block is always exactly half the local
+tokens and every shape is static. The halved boundaries are exact for
+the same reason: every local boundary is even.
+
+### The `math` ring
+
+`_PackedRingAttention` is chapter 8's `math` ring over `(B, H, S/cp, D)`
+blocks, with a document mask on every block and the half-blocks gathered
+instead of sliced:
+
+* **diagonal:** the whole block, masked to the same document and not later;
+* **early keys:** K and V gathered at the early indices, `(B, H, S/(2cp), D)`,
+  masked to the same document; the result merges into every row;
+* **late queries:** Q gathered at the late indices, masked to the same
+  document. Its result merges into the running output and log-sum-exp of
+  those rows, gathered and then scattered back.
+
+The backward follows the forward block by block, with the final output
+and log-sum-exp as in chapter 8. The early-key gradients go back to their
+K/V positions with `scatter_add_`, and the late-query gradients to their Q
+positions the same way. The K/V gradient travels the ring with its block,
+in fp32, exactly as in chapter 8.
+
+### The fused ring
+
+`_PackedRingAttentionVarlen` runs every block on the varlen kernels of
+[phase 2](#attention) over the flattened `(B · S/cp, H, D)` tokens, so no
+block needs a mask:
+
+| Block | Queries, boundaries | Keys, boundaries | Causal |
+| --- | --- | --- | --- |
+| diagonal | all, `cu_seqlens_flat` | all, `cu_seqlens_flat` | yes |
+| early keys | all, `cu_seqlens_flat` | early halves, `cu_seqlens_half_flat` | no |
+| late queries | late halves, `cu_seqlens_half_flat` | all, `cu_seqlens_flat` | no |
+
+The half-blocks are `index_select`s with the flat indices. The late
+queries' results merge into their rows with `index_copy_`, and the
+gradients accumulate with `index_add_`. `max_seqlen` is the static bound
+of each side, `S/cp` or `S/(2cp)`, never more than the side's token count,
+as the memory-efficient kernel requires
+([phase 0](#phase-0--kernel-feasibility)).
+
+**The log-sum-exp.** The ring merges every block's log-sum-exp into one
+per token, `(T, H)` in fp32, and hands the final one back to each block's
+backward. cuDNN and flash already return it per token, as `(H, T)`. The
+memory-efficient kernel, which runs the fp32 pass, returns
+`(docs, H, ⌈max_q / 32⌉ · 32)`, padded per document. Phase 2 never had to
+touch that layout; the ring converts it both ways, with each query
+token's `(document, offset)` from a `searchsorted` of its boundaries: a
+gather after the forward, a scatter into a zero tensor before the
+backward. The diagonal and early-key blocks share their queries'
+boundaries, so they share one converted tensor; the late queries get
+their own.
+
+As in chapter 8's fused ring, the backward takes the output in the input
+dtype, since that is what the kernels accept. Each block's dropout RNG
+state is kept from its forward and handed to its backward; at `p = 0` it
+is never used.
+
+### Checking it
+
+[`tools/check_packed_sequences.py`](tools/check_packed_sequences.py) with
+`--cp-comm-type p2p` checks the ring against the per-document reference,
+which is a stronger check than comparing it with `all_gather`. Results on
+H100s, `S = 64` and 4 rows per DP rank unless noted. Every layout passed:
+
+| Layout | Backend | fp32 worst error | bf16 error vs the reference's |
+| --- | --- | --- | --- |
+| CP 2 × DP 2 | `math` | 1.6e-6 | 1.12× |
+| CP 2 × DP 2 | `sdpa` | 1.3e-6 | 1.18× |
+| CP 2 × DP 2, each of the six grad-sync impls | `sdpa` | 1.3e-6 | 1.18× |
+| CP 4 | `math` | 1.2e-6 | 1.31× |
+| CP 4 | `sdpa` | 2.2e-6 | 1.11× |
+| CP 4, `S = 512`, 2 rows (44 documents on rank 0) | `sdpa`, cuDNN | 1.5e-6 | 1.39× |
+| CP 4, `S = 512`, 2 rows | `sdpa`, flash | 1.5e-6 | 1.20× |
+| CP 2 × TP 2 + SP | `math` | 1.1e-6 | 1.17× |
+| CP 2 × TP 2 + SP | `sdpa` | 1.2e-6 | 1.56× |
+
+With `sdpa` the fp32 pass runs the memory-efficient kernel, so every
+`sdpa` row also checks the log-sum-exp conversion. At CP 2, rank 0 only
+meets late-query blocks and rank 1 only early-key blocks; CP 4 gives
+every rank both. The flash runs use `S = 512` on purpose: at `S = 64`
+every document is a few tokens, and flash and cuDNN then return
+bit-identical results, so a flash run there proves only that the path
+runs. On documents of tens to thousands of tokens their bf16 outputs
+differ by up to 8e-3.
+
+The chapter 8 checker, packing off, still passes: CP 2 `p2p` (1.6e-6,
+1.37×) and `all_gather` (8.6e-7, 1.14×), and CP 4 `p2p` with `sdpa`
+(1.5e-6, 1.50×).
+
+**Negative controls** under the ring, at CP 2 × DP 2 with `math` unless
+noted:
+
+| `--break` | What it does | Result |
+| --- | --- | --- |
+| `halves` | Chapter 8's half-blocks: the halves of the row rather than of each document | fails: NaN with `math` (fully masked rows), logits error 1.1 with `sdpa` at CP 2 and 1.3 at CP 4 |
+| `leak` | Every row one document | fails: logits error 1.0–1.2 |
+| `boundary` | Every boundary inside a row one pad multiple late | fails: logits error 1.1–1.4 |
+| `count` | Targets counted before the split | fails: every gradient off by exactly 0.50 |
+| `mean` | Each rank's own mean loss | fails: gradient errors 3e-2 to 0.13 |
+| `positions` | Positions run through the row | passes, `math` at CP 2 and `sdpa` at CP 4, as it should |
+
+**The checker passed NaN.** The first `halves` run with `math` printed
+`[ok]` with every error NaN: `nan > tolerance` is false. Both checkers
+now fail unless the error is within tolerance (`not err <= tol`), which
+NaN never is. Every pass reported in earlier phases had finite errors,
+so none of them changes.
+
+The plan also had a control that treats a ghost document as a real one.
+It has no natural form here: a ghost has no tokens, so no index or mask
+ever refers to one, and the only place it appears is in the varlen
+kernels' boundaries. Those are exercised by every run above, since every
+row of the checker's batch ends in at least one ghost entry.
+
+### Training runs
+
+200 steps on wikitext with the phase 3 settings (`--seq-len 256`,
+batch 8 per DP rank, bf16, `--dropout 0`). CP 2 × DP 2 uses
+`--packed-seq-pad-multiple 4`, like the phase 3 runs it is compared with;
+CP 4 uses 8. Loss every 40 steps:
+
+| Step | CP 2 `p2p`, `math` | CP 2 `p2p`, `sdpa` | phase 3: CP 1 and CP 2 `all_gather` | CP 4 `p2p`, `sdpa` | CP 4 `all_gather`, `sdpa` |
+| --- | --- | --- | --- | --- | --- |
+| 40 | 9.9214 | 9.9213 | 9.9213–9.9214 | 9.9541 | 9.9541 |
+| 80 | 8.3671 | 8.3671 | 8.3671 | 8.4114 | 8.4114 |
+| 120 | 7.1024 | 7.1024 | 7.1024 | 7.1605 | 7.1606 |
+| 160 | 6.8852 | 6.8852 | 6.8852–6.8853 | 6.9520 | 6.9519 |
+| 200 | 6.8515 | 6.8514 | 6.8514–6.8515 | 6.9252 | 6.9251 |
+
+The ring follows `all_gather` and CP 1 to 1e-4 at every logged step, on
+both backends. CP 4 runs DP 1, a different global batch, so it has its
+own curve. A packed CP 2 × DP 1 run with pad multiple 8 gives 9.9540 at
+step 40, against CP 4's 9.9541.
+
+A single-GPU run with the same data is not on that curve (9.9711 at
+step 40), with or without packing: unpacked, one GPU gives 10.0127
+against CP 2's and CP 4's 10.0013. That is chapter 8's loader. Without
+`torch.distributed` there is no `DistributedSampler`, and
+`DataLoader(shuffle=True)` draws a different order of rows.
+
+**Throughput**, global tokens per second, as a sanity check only:
+
+| Run | `p2p` `math` | `p2p` `sdpa` | `all_gather` `math` | `all_gather` `sdpa` |
+| --- | --- | --- | --- | --- |
+| CP 2 × DP 2 | 192k | 198k | 244k | 249k |
+| CP 4 | | 86k | | 120k |
+
+At `S = 256` the ring is slower than `all_gather`: it runs `cp` small
+blocks one after another, plus gathers and scatters, where `all_gather`
+runs one masked attention over `S/cp × S`. The ring's advantage is
+memory, `O(S/cp)` K/V per rank rather than `O(S)`, which only pays at
+sequence lengths this model does not reach. Phase 7 measures both at
+long sequences.
 
 ---
 

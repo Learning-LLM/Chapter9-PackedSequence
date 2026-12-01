@@ -186,9 +186,6 @@ class Transformer(nn.Module):
                     f"the packed batch is split for CP {packed_seq_params.context_parallel_size}, "
                     f"the model runs CP {self.context_parallel_size}"
                 )
-            if self.context_parallel_size > 1 and self.config.cp_comm_type != "all_gather":
-                raise NotImplementedError("packed sequences under context parallelism need cp_comm_type='all_gather'")
-
         if self.pre_process:
             with nvtx_range("embedding"):
                 x = self.token_embedding(input_ids)
@@ -203,11 +200,13 @@ class Transformer(nn.Module):
                 # This rank's tokens' positions: split with the tokens under CP.
                 cos, sin = self.rotary.at(packed_seq_params.position_ids)
                 attn_mask = None
-                if self.config.attention_backend == "math":
+                # None for the p2p ring, which builds its own per block.
+                ring = self.context_parallel_size > 1 and self.config.cp_comm_type == "p2p"
+                if self.config.attention_backend == "math" and not ring:
                     visible = packed_seq_params.attention_mask()
                     attn_mask = torch.zeros(visible.shape, device=device)
                     attn_mask.masked_fill_(~visible, float("-inf"))
-                elif self.context_parallel_size > 1:
+                elif self.context_parallel_size > 1 and not ring:
                     # all_gather on the fused kernels: SDPA with the boolean
                     # mask. At CP = 1 the varlen kernels take the boundaries.
                     attn_mask = packed_seq_params.attention_mask()

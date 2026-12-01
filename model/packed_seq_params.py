@@ -68,6 +68,59 @@ class PackedSeqParams:
         end = torch.full((1,), batch * seq_len, dtype=starts.dtype, device=starts.device)
         return torch.cat((starts, end))
 
+    @cached_property
+    def local_document_ids(self) -> torch.Tensor:
+        """``(B, S / cp)``: the document of each of this rank's tokens."""
+        token = torch.arange(self.max_seqlen, device=self.cu_seqlens.device).expand(self.cu_seqlens.size(0), -1)
+        # Document i holds the local tokens t with local_cu[i] <= t < local_cu[i + 1].
+        return torch.searchsorted(self.local_cu_seqlens[:, 1:].contiguous(), token.contiguous(), right=True)
+
+    @cached_property
+    def half_indices(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """``(early, late, document)``, each ``(B, S / (2·cp))``: the ring's half-blocks.
+
+        Every document's local share is its early chunk followed by its late
+        chunk, of equal length. ``early`` and ``late`` are the local positions
+        of each document's early and late halves, document after document;
+        ``document`` is the document of each. Megatron's
+        ``thd_read_half_tensor``, as an index.
+        """
+        half_cu = self.local_cu_seqlens // 2
+        token = torch.arange(self.max_seqlen // 2, device=half_cu.device).expand(half_cu.size(0), -1).contiguous()
+        document = torch.searchsorted(half_cu[:, 1:].contiguous(), token, right=True)
+        start = half_cu.gather(1, document)
+        early = self.local_cu_seqlens.gather(1, document) + token - start
+        late = early + half_cu.gather(1, document + 1) - start
+        return early, late, document
+
+    @cached_property
+    def half_indices_flat(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """``(early, late)``, each ``(B · S / (2·cp),)``: the half-blocks over the flattened tokens."""
+        early, late, _ = self.half_indices
+        offsets = torch.arange(early.size(0), device=early.device).unsqueeze(1) * self.max_seqlen
+        return (early + offsets).reshape(-1), (late + offsets).reshape(-1)
+
+    @cached_property
+    def cu_seqlens_half_flat(self) -> torch.Tensor:
+        """The half-blocks' boundaries over their ``B · S / (2·cp)`` tokens: :attr:`cu_seqlens_flat` halved."""
+        return self.cu_seqlens_flat // 2
+
+    def ring_masks(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """The ``math`` ring's masks, ``True`` where attention is **not** allowed.
+
+        * diagonal, ``(B, 1, S/cp, S/cp)``: same document, not later;
+        * early keys, ``(B, 1, S/cp, S/(2·cp))``: same document;
+        * late queries, ``(B, 1, S/(2·cp), S/cp)``: same document.
+        """
+        document = self.local_document_ids
+        _, _, half_document = self.half_indices
+        token = torch.arange(self.max_seqlen, device=document.device)
+        later = token.unsqueeze(0) > token.unsqueeze(1)
+        diagonal = (document.unsqueeze(2) != document.unsqueeze(1)) | later
+        early_keys = document.unsqueeze(2) != half_document.unsqueeze(1)
+        late_queries = half_document.unsqueeze(2) != document.unsqueeze(1)
+        return diagonal.unsqueeze(1), early_keys.unsqueeze(1), late_queries.unsqueeze(1)
+
     def global_indices(self, cp_rank: int | None = None) -> torch.Tensor:
         """``(B, S / cp)``: where CP rank ``cp_rank``'s tokens sit in the full row (default: this rank)."""
         rank = self.context_parallel_rank if cp_rank is None else cp_rank

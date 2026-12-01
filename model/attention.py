@@ -12,6 +12,7 @@ from . import parallel_state as mpu
 from .context_parallel import gather_kv_from_context_parallel_region, ring_attention
 from .mappings import gather_from_sequence_parallel_region
 from .nvtx import nvtx_range
+from .packed_ring_attention import packed_ring_attention
 from .packed_seq_params import PackedSeqParams
 from .random import tensor_model_parallel_rng
 from .rotary_embedding import apply_rotary_emb
@@ -137,7 +138,8 @@ class MultiHeadAttention(nn.Module):
         The ``math`` path gets them as ``attn_mask`` (same document, causal);
         at CP = 1 ``sdpa`` runs the varlen kernels on the documents'
         boundaries instead. Under CP, ``all_gather`` takes the mask on either
-        backend, over the gathered keys.
+        backend, over the gathered keys, and ``p2p`` runs the per-document
+        ring (:func:`~model.packed_ring_attention.packed_ring_attention`).
         """
         scale = 1.0 / math.sqrt(self.d_head)
         if packed_seq_params is not None and self.attention_backend == "sdpa" and self.context_parallel_size == 1:
@@ -149,8 +151,11 @@ class MultiHeadAttention(nn.Module):
                 return varlen_attention(q, k, v, packed_seq_params, scale)
 
         if self.context_parallel_size > 1 and self.cp_comm_type == "p2p":
+            fused = self.attention_backend == "sdpa"
             with nvtx_range("cp-ring-attention"):
-                return ring_attention(q, k, v, scale, fused=self.attention_backend == "sdpa")
+                if packed_seq_params is not None:
+                    return packed_ring_attention(q, k, v, packed_seq_params, scale, fused=fused)
+                return ring_attention(q, k, v, scale, fused=fused)
 
         if self.context_parallel_size > 1:
             with nvtx_range("cp-all-gather-kv"):
