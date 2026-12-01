@@ -135,10 +135,12 @@ class MultiHeadAttention(nn.Module):
 
         With ``packed_seq_params`` the batch holds several documents per row.
         The ``math`` path gets them as ``attn_mask`` (same document, causal);
-        ``sdpa`` runs the varlen kernels on the documents' boundaries instead.
+        at CP = 1 ``sdpa`` runs the varlen kernels on the documents'
+        boundaries instead. Under CP, ``all_gather`` takes the mask on either
+        backend, over the gathered keys.
         """
         scale = 1.0 / math.sqrt(self.d_head)
-        if packed_seq_params is not None and self.attention_backend == "sdpa":
+        if packed_seq_params is not None and self.attention_backend == "sdpa" and self.context_parallel_size == 1:
             if self.training and self.attn_dropout.p > 0:
                 raise NotImplementedError(
                     "attention dropout on packed sequences needs attention_backend='math'"

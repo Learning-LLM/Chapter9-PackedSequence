@@ -181,8 +181,13 @@ class Transformer(nn.Module):
         if packed_seq_params is not None:
             if attention_mask is not None:
                 raise ValueError("packed sequences take no padding attention_mask")
-            if self.context_parallel_size > 1:
-                raise NotImplementedError("packed sequences are not supported under context parallelism yet")
+            if packed_seq_params.context_parallel_size != self.context_parallel_size:
+                raise ValueError(
+                    f"the packed batch is split for CP {packed_seq_params.context_parallel_size}, "
+                    f"the model runs CP {self.context_parallel_size}"
+                )
+            if self.context_parallel_size > 1 and self.config.cp_comm_type != "all_gather":
+                raise NotImplementedError("packed sequences under context parallelism need cp_comm_type='all_gather'")
 
         if self.pre_process:
             with nvtx_range("embedding"):
@@ -195,13 +200,17 @@ class Transformer(nn.Module):
 
         with nvtx_range("rotary+mask"):
             if packed_seq_params is not None:
+                # This rank's tokens' positions: split with the tokens under CP.
                 cos, sin = self.rotary.at(packed_seq_params.position_ids)
-                # None for sdpa: the varlen kernels take the boundaries instead.
                 attn_mask = None
                 if self.config.attention_backend == "math":
                     visible = packed_seq_params.attention_mask()
                     attn_mask = torch.zeros(visible.shape, device=device)
                     attn_mask.masked_fill_(~visible, float("-inf"))
+                elif self.context_parallel_size > 1:
+                    # all_gather on the fused kernels: SDPA with the boolean
+                    # mask. At CP = 1 the varlen kernels take the boundaries.
+                    attn_mask = packed_seq_params.attention_mask()
             elif self.context_parallel_size > 1:
                 cos, sin, attn_mask = self._context_parallel_tables(
                     seq_len * self.context_parallel_size, device

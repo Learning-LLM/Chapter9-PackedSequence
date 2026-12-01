@@ -70,6 +70,56 @@ def get_batch_on_this_cp_rank(tensor: torch.Tensor, seq_dim: int = 1) -> torch.T
     )
 
 
+def packed_zigzag_indices(
+    cu_seqlens: torch.Tensor, seq_len: int, cp_size: int, cp_rank: int
+) -> torch.Tensor:
+    """``(B, S / cp)``: the full-row positions of CP rank ``cp_rank``'s tokens of a packed batch.
+
+    The zigzag split applied to **every document** rather than to the row
+    (Transformer Engine's ``thd_get_partitioned_indices``, which Megatron
+    uses): each document of length ``L`` is cut into ``2 · cp`` chunks of
+    ``L / (2 · cp)``, and the rank keeps chunks ``cp_rank`` and
+    ``2 · cp − 1 − cp_rank`` of each, early then late, document after
+    document. Every document is then balanced across the ranks by itself, and
+    the rank's boundaries are ``cu_seqlens / cp``. Every length must be a
+    multiple of ``2 · cp``: the dataset pads documents to make it so.
+
+    ``cu_seqlens`` is ``(B, max_docs + 1)``, ending in the row length
+    ``seq_len``, which is passed as a Python int so that nothing is read back
+    from the device: static shapes throughout, so no host sync.
+    """
+    cu = cu_seqlens.long()
+    local_cu = cu // cp_size
+    token = torch.arange(seq_len // cp_size, device=cu.device).expand(cu.size(0), -1).contiguous()
+    # The local document of each token: the number of interior local
+    # boundaries at or before it.
+    doc = torch.searchsorted(local_cu[:, 1:].contiguous(), token, right=True)
+    local_start = local_cu.gather(1, doc)
+    chunk = (local_cu.gather(1, doc + 1) - local_start) // 2
+    offset = token - local_start
+    late = offset >= chunk
+    chunk_index = torch.where(late, 2 * cp_size - 1 - cp_rank, cp_rank)
+    return cu.gather(1, doc) + chunk_index * chunk + offset - late * chunk
+
+
+def get_packed_batch_on_this_cp_rank(
+    cu_seqlens: torch.Tensor, *tensors: torch.Tensor
+) -> tuple[torch.Tensor, ...]:
+    """This CP rank's tokens of each ``(B, S)`` tensor of a packed batch, ``(B, S / cp)``.
+
+    The per-document counterpart of :func:`get_batch_on_this_cp_rank`, applied
+    to ``input_ids``, ``labels`` and ``position_ids`` alike, so every (input,
+    label, position) triple stays together. ``cu_seqlens`` stays the full
+    row's; :class:`~model.packed_seq_params.PackedSeqParams` derives the
+    rank's own boundaries from it.
+    """
+    cp_size = mpu.get_context_parallel_world_size()
+    if cp_size == 1:
+        return tensors
+    index = packed_zigzag_indices(cu_seqlens, tensors[0].size(1), cp_size, mpu.get_context_parallel_rank())
+    return tuple(t.gather(1, index) for t in tensors)
+
+
 def all_gather_causal_mask(
     seq_len: int, cp_size: int, cp_rank: int, device: torch.device
 ) -> torch.Tensor:

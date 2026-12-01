@@ -63,6 +63,13 @@ attention in PyTorch and keeps everything else as close to Megatron as it can.
   - [Resetting positions is invisible to RoPE](#resetting-positions-is-invisible-to-rope)
   - [Training runs](#training-runs)
 - [Phase 3 — Per-document zigzag and `all_gather`](#phase-3--per-document-zigzag-and-all_gather)
+  - [The per-document split](#the-per-document-split)
+  - [`PackedSeqParams` under CP](#packedseqparams-under-cp)
+  - [Attention over the gathered keys](#attention-over-the-gathered-keys)
+  - [Counting targets after the split](#counting-targets-after-the-split)
+  - [Refusals](#refusals-1)
+  - [Checking it](#checking-it-2)
+  - [Training runs](#training-runs-1)
 - [Phase 4 — Per-document ring attention (`p2p`)](#phase-4--per-document-ring-attention-p2p)
 - [Phase 5 — MoE under packing](#phase-5--moe-under-packing)
 - [Phase 6 — CUDA graphs](#phase-6--cuda-graphs)
@@ -83,7 +90,7 @@ how it will be checked.
 | [0](#phase-0--kernel-feasibility) | A probe of PyTorch's variable-length attention kernels: log-sum-exp layouts, empty documents, the ring's block shapes, CUDA graph capture | ✅ done |
 | [1](#phase-1--the-packed-dataset) | `--packed-sequences`: document-aware packing with per-document targets, positions and `cu_seqlens`; a cross-rank dataset check; packing statistics | ✅ done |
 | [2](#phase-2--the-packed-model-at-cp--1) | The model consumes packed batches at CP = 1, with TP, SP and DP: `PackedSeqParams`, RoPE from positions, document-masked `math` and varlen `sdpa` attention, a global per-token loss | ✅ done |
-| [3](#phase-3--per-document-zigzag-and-all_gather) | Context parallelism: every document split in zigzag order; `all_gather` attention with a document mask, as the reference | planned |
+| [3](#phase-3--per-document-zigzag-and-all_gather) | Context parallelism: every document split in zigzag order; `all_gather` attention with a document mask, as the reference | ✅ done |
 | [4](#phase-4--per-document-ring-attention-p2p) | `p2p` ring attention with chapter 8's block rules applied per document, in `math` and fused form | planned |
 | [5](#phase-5--moe-under-packing) | MoE under packing: padding tokens, capacity and the router statistics | planned |
 | [6](#phase-6--cuda-graphs) | `--cuda-graph` with packed inputs | planned |
@@ -633,8 +640,10 @@ static shapes, so nothing is read back to the host:
 | `position_ids` | `(B, S)` | Restarting in every document, from the dataset |
 | `max_seqlen` | Python int | The row length `S`: a bound on any document's length |
 | `cu_seqlens_flat` | `(B · max_docs + 1,)` int32 | The boundaries over the flattened `B · S` tokens, for the varlen kernels |
-| `document_ids` | `(B, S)` | Each token's document index within its row |
 | `attention_mask()` | `(B, 1, S, S)` bool | Same document and not later: the `math` path's mask |
+
+Phase 3 adds the CP rank and size, and the members that depend on them
+([`PackedSeqParams` under CP](#packedseqparams-under-cp)).
 
 `cu_seqlens_flat` adds `b · S` to row `b`'s boundaries and drops each
 row's final `S`, which is the next row's start. A row's ghost entries then
@@ -642,9 +651,9 @@ sit on the next row's start and stay zero-length. With the worked example
 of [phase 1](#a-worked-example), the two rows `[0, 8, 12, 16]` and
 `[0, 8, 16, 16]` become `[0, 8, 12, 16, 24, 32, 32]`.
 
-`document_ids` is a `searchsorted` of every token index into the row's
-interior boundaries: document `i` holds the tokens with
-`cu[i] ≤ t < cu[i + 1]`.
+`attention_mask()` finds each token's document with a `searchsorted` of
+its index into the row's interior boundaries: document `i` holds the
+tokens with `cu[i] ≤ t < cu[i + 1]`.
 
 **`max_seqlen` is a bound, not the true maximum.** Megatron's
 `pretrain_gpt.py` reads the true maximum with `int(max_seqlen.item())`,
@@ -736,12 +745,12 @@ add:
 
 | Combination | Until |
 | --- | --- |
-| `--context-parallel-size` > 1 | [phase 3](#phase-3--per-document-zigzag-and-all_gather) |
+| `--context-parallel-size` > 1 | [phase 3](#phase-3--per-document-zigzag-and-all_gather) (`all_gather`), [phase 4](#phase-4--per-document-ring-attention-p2p) (`p2p`) |
 | `--num-moe-experts` | [phase 5](#phase-5--moe-under-packing) |
 | `--cuda-graph` | [phase 6](#phase-6--cuda-graphs) |
 
 The `Transformer` refuses a padding `attention_mask` together with packed
-sequences, and packed sequences under CP.
+sequences, and, in phase 2, packed sequences under CP.
 
 ### Checking it
 
@@ -807,7 +816,7 @@ scores contribute exact zeros.
 | `leak` | Every row one document, so attention crosses documents | fails, `math` and `sdpa` alike: logits error 1.4, embedding gradient 0.93 |
 | `mean` | Each rank's own mean loss instead of the global per-token mean | fails at DP 2: gradient errors about 2.5e-2 |
 | `boundary` | Every boundary inside a row one token late | fails, `math` and `sdpa` alike: logits error 1.1, embedding gradient 0.96 |
-| `positions` | Positions run through the row instead of restarting | passes, as it should (next section) |
+| `positions` | Every token's position is its index in the row instead of restarting | passes, as it should (next section) |
 
 `mean` only shows at DP > 1. At DP 1 the local count is the global
 count, so the two losses are the same.
@@ -886,16 +895,250 @@ pays for them at long sequence lengths is the question for phase 7.
 
 ## Phase 3 — Per-document zigzag and `all_gather`
 
-*Planned.* Under CP, each document part is cut into `2·cp` chunks and CP
-rank `r` keeps chunks `r` and `2cp − 1 − r` of every part, Megatron's
-`thd_get_partitioned_indices`. Every rank then holds `S/cp` tokens and the
-same share of every document, so the causal work stays balanced however the
-row is divided into documents. `position_ids` and `labels` are split with
-the same index. `all_gather` attention gathers K and V as in chapter 8 and
-masks with the document rule. It is the reference for phase 4.
+Packed sequences train under context parallelism with
+`--cp-comm-type all_gather`, alongside TP, SP and DP, on both backends.
+Every document is split across the CP ranks in zigzag order. The packed
+model matches the per-document reference at CP 2 and CP 4, and a CP 2 run
+trains on the same curve as CP 1 to 1e-4. This path is the reference for
+the ring of [phase 4](#phase-4--per-document-ring-attention-p2p).
 
-**Checking it.** Packed CP 2 and CP 4 against packed CP = 1 on the same data
-(an explicit `--packed-seq-pad-multiple`), with the chapter 8 checks.
+```bash
+torchrun --standalone --nproc-per-node 4 -m train.train \
+    --packed-sequences --dropout 0 \
+    --context-parallel-size 2 --cp-comm-type all_gather [--attention-backend sdpa]
+```
+
+What changed, by file:
+
+| File | Change |
+| --- | --- |
+| [`model/context_parallel.py`](model/context_parallel.py) | `packed_zigzag_indices`, `get_packed_batch_on_this_cp_rank`: the per-document split |
+| [`model/packed_seq_params.py`](model/packed_seq_params.py) | The CP rank and size; local boundaries; the mask over the gathered keys |
+| [`model/transformer.py`](model/transformer.py), [`attention.py`](model/attention.py) | Packed batches under CP take the `all_gather` path, with the document mask on both backends |
+| [`train/trainer.py`](train/trainer.py) | The packed batch split per document; targets counted after the split |
+| [`train/train.py`](train/train.py) | CP allowed with `all_gather`; `p2p` still refused |
+| [`tools/check_packed_sequences.py`](tools/check_packed_sequences.py) | CP layouts, a check of the split itself, the `keys` and `count` controls |
+
+The unpacked CP path is chapter 8's, unchanged.
+
+### The per-document split
+
+Chapter 8 splits the row into `2·cp` chunks, and CP rank `r` keeps chunks
+`r` and `2cp − 1 − r`: one early and one late, so every rank does the
+same causal work. Applied to a packed row that balance is lost. Each
+document's own causal triangle is what costs, and a whole-row split would
+hand some ranks most of a long document's early tokens and others its
+late ones. Megatron's `thd_get_partitioned_indices` (Transformer Engine)
+applies the zigzag to **every document** instead, and so does this
+chapter: each document is cut into `2·cp` chunks, and rank `r` keeps
+chunks `r` and `2cp − 1 − r` of each, early half first.
+
+With the worked example of [phase 1](#a-worked-example), the row
+`[0, 8, 12, 16]` at CP 2: document 0 (8 tokens) has chunks of 2, document 1
+and 2 (4 tokens each) chunks of 1.
+
+| CP rank | Document 0 | Document 1 | Document 2 | Local `cu_seqlens` |
+| --- | --- | --- | --- | --- |
+| 0 | 0 1 · 6 7 | 8 · 11 | 12 · 15 | `[0, 4, 6, 8]` |
+| 1 | 2 3 · 4 5 | 9 · 10 | 13 · 14 | `[0, 4, 6, 8]` |
+
+Every rank holds `1 / cp` of every document, so its local boundaries are
+the global ones divided by `cp`, and every rank's are the same. This is
+why phase 1 pads every document to a multiple of `2·cp`
+([the pad multiple](#the-pad-multiple)): each document must cut into
+`2·cp` equal chunks. A ghost document has length 0 and stays length 0.
+
+`packed_zigzag_indices(cu_seqlens, S, cp, r)` computes the `(B, S/cp)`
+full-row index of each of rank `r`'s tokens, on the GPU and with no host
+read: a `searchsorted` of every local position into the local boundaries
+finds its document, and then
+
+```python
+chunk = (local_cu[doc + 1] - local_cu[doc]) // 2    # one of the 2·cp chunks
+offset = token - local_cu[doc]                       # within this rank's share
+late = offset >= chunk
+chunk_index = torch.where(late, 2 * cp - 1 - r, r)
+index = cu[doc] + chunk_index * chunk + offset - late * chunk
+```
+
+`get_packed_batch_on_this_cp_rank(cu_seqlens, input_ids, labels,
+position_ids)` gathers all three with that index; at CP = 1 it returns
+them untouched. `labels` are split with their tokens, so every target
+stays with the position that predicts it. `position_ids` too, so RoPE
+rotates each token by its position in its own document, wherever it
+landed.
+
+### `PackedSeqParams` under CP
+
+`cu_seqlens` stays the **full** row's boundaries; `position_ids` is the
+rank's `(B, S/cp)` share. The new members:
+
+| Member | Shape | What it is |
+| --- | --- | --- |
+| `context_parallel_size`, `context_parallel_rank` | Python ints | 1 and 0 by default, the phase 2 case |
+| `max_seqlen` | Python int | The local row length `S/cp` |
+| `local_cu_seqlens` | `(B, max_docs + 1)` | `cu_seqlens // cp`: this rank's boundaries |
+| `cu_seqlens_flat` | `(B · max_docs + 1,)` | Now built from the local boundaries, offset by `b · S/cp` |
+| `global_indices(r)` | `(B, S/cp)` | Where rank `r`'s tokens sit in the full row (default: this rank) |
+| `key_indices()` | `(B, S)` | The full-row index of every key, in the order `all_gather` returns them |
+| `attention_mask()` | `(B, 1, S/cp, S)` bool | This rank's queries against every key: same document, not later |
+
+At CP = 1 everything reduces to phase 2: the local boundaries are the
+global ones, `global_indices()` is `0 … S − 1`, and so is `key_indices()`.
+
+### Attention over the gathered keys
+
+The `all_gather` path of chapter 8 gathers K and V over the CP group,
+concatenated in CP-rank order, and each rank's piece in its own zigzag
+order. Its unpacked causal mask already accounts for that order. The
+packed mask must too. `attention_mask()` compares **full-row indices**: a
+query at row index `q` sees a key at row index `k` when both are in the
+same document and `k ≤ q`, where the keys' indices come from
+`key_indices()`, rank 0's `global_indices` followed by rank 1's and so on.
+For the example above, rank 0's keys are row indices
+`0 1 6 7 8 11 12 15 2 3 4 5 9 10 13 14`.
+
+Both backends take this mask: `math` as the additive `−inf` mask, `sdpa`
+as the boolean mask to `scaled_dot_product_attention`. The varlen kernels
+of phase 2 do not apply: a rank's queries are two separate chunks of each
+document, and the keys are the whole document in gathered order, so
+neither side is a run of contiguous documents. Phase 4 brings the varlen
+kernels back, block by block in the ring. Dropout keeps phase 2's rule:
+`math` applies it as in chapter 8, `sdpa` refuses it.
+
+The `Transformer` checks that the batch was split for the model's CP size,
+and refuses packed sequences under CP with any `cp_comm_type` other than
+`all_gather`.
+
+### Counting targets after the split
+
+`count_global_targets` sums the target count over DP × CP, so each rank
+must count only the targets it holds. The trainer therefore splits first
+and counts after. Counted before the split, every CP rank would count the
+whole row's targets, and the count would be `cp` times too large: the
+gradients would come out `1 / cp` of the true ones. `per_token_loss` and
+the gradient sync are otherwise unchanged from
+[phase 2](#the-per-token-loss), since the derivation already ran over
+DP × CP. The logged loss is the same ratio of sums, over DP × CP.
+
+### Refusals
+
+`--packed-sequences` with `--context-parallel-size` > 1 now needs
+`--cp-comm-type all_gather`. The default, `p2p`, is refused until
+[phase 4](#phase-4--per-document-ring-attention-p2p):
+
+```
+--packed-sequences: context parallelism needs --cp-comm-type all_gather (the p2p ring is not supported yet)
+```
+
+The pad multiple must still be divisible by `2·cp`, as in phase 1.
+
+### Checking it
+
+[`tools/check_packed_sequences.py`](tools/check_packed_sequences.py) now
+takes `--context-parallel-size` and `--cp-comm-type`. The reference is
+unchanged: a CP = 1 model running every document alone. The model under
+test runs this rank's per-document share of the packed rows. The checker
+compares:
+
+* **the split** itself: the CP ranks' indices tile every row exactly, and
+  every rank holds `1 / cp` of every document;
+* **logits** at this rank's tokens, picked from the reference with
+  `global_indices()`;
+* **loss**: the packed sums all-reduced over CP against the reference sum;
+* **gradients**, after `sync_gradients`, against the reference's summed
+  over DP.
+
+The default pad multiple is `2·cp` (combined with TP under SP), so every
+document splits evenly.
+
+```bash
+torchrun --standalone --nproc-per-node 4 -m tools.check_packed_sequences \
+    --context-parallel-size 2 [--attention-backend sdpa] \
+    [--tensor-model-parallel-size 2 --sequence-parallel] [--break keys]
+```
+
+Results on H100s, `S = 64` and 4 rows per DP rank unless noted. Every
+layout passed:
+
+| Layout | Backend | Documents on rank 0 | fp32 worst error | bf16 error vs the reference's |
+| --- | --- | --- | --- | --- |
+| DP 2 (CP 1, regression) | `math` | 53 | 7.0e-7 | 1.00× |
+| CP 2 × DP 2 | `math` | 20 | 9.8e-7 | 1.09× |
+| CP 2 × DP 2 | `sdpa` | 20 | 1.3e-6 | 1.12× |
+| CP 2 × DP 2, each of the six grad-sync impls | `math` | 20 | 1.0e-6 | 1.09× |
+| CP 4 | `math` | 18 | 5.7e-7 | 1.15× |
+| CP 4, `S = 512` | `sdpa` | 44 | 1.8e-6 | 1.26× |
+| CP 2 × TP 2 + SP | `sdpa` | 20 | 1.4e-6 | 1.10× |
+
+The bf16 ratios sit a little above phase 2's 1.00×: under CP the
+attention runs over the keys in gathered order, with a dense mask, so its
+bf16 rounding no longer follows the reference's exactly, as with
+chapter 8's unpacked CP. They stay well inside 2×.
+
+The chapter 8 checker, with packing off, still passes:
+[`tools/check_context_parallel.py`](tools/check_context_parallel.py) at
+CP 2 with `p2p` (1.6e-6, 1.37×) and `all_gather` (8.6e-7, 1.14×), and
+CP 2 × TP 2 + SP with `p2p` (1.6e-6, 1.59×). The phase 2 layouts at
+TP 2 + SP pass with all six grad-sync implementations, as before.
+
+**Negative controls**, at CP 2 × DP 2 with `math` unless noted. Two are
+new and specific to CP:
+
+| `--break` | What it does | Result |
+| --- | --- | --- |
+| `keys` | The mask assumes `all_gather` returns the keys in row order, not rank order | fails, `math` and `sdpa`: logits error 1.3–1.4, loss 1.0e-2 |
+| `count` | Targets counted before the split, so `cp` times too many | fails: every gradient off by exactly 0.50, the `1 / cp` predicted |
+| `leak` | Every row one document | fails: logits error 1.0–1.2 |
+| `boundary` | Every boundary inside a row one pad multiple late | fails: logits error 1.1–1.4; at CP 1 too, `math` and `sdpa` |
+| `mean` | Each rank's own mean loss | fails: gradient errors 3e-2 to 0.13 |
+| `positions` | Every token's position is its row index instead of restarting | passes, at CP 2 and CP 1, as it should ([phase 2](#resetting-positions-is-invisible-to-rope)) |
+
+`keys` breaks only the order of the keys, not which keys are in the
+document. That it fails at a logits error of 1.4 shows the order
+matters: it is the one detail the gathered mask adds over phase 2.
+
+The first version of the `positions` control failed at CP 2, with logits
+errors of 0.2. That version gave each rank positions `0 … S/cp − 1`,
+which are not row indices under CP: a rank's two chunks of a document are
+not adjacent in the row, so the offsets between them came out wrong, and
+the model was right to differ. Given each token's true row index, the
+zigzag split of `0 … S − 1`, it passes as at CP 1.
+
+### Training runs
+
+200 steps on wikitext with the defaults: `--seq-len 256 --num-layers 4
+--d-model 256 --num-heads 4`, batch 8 per DP rank, bf16, `--dropout 0`,
+and `--packed-seq-pad-multiple 4` in every run, so the CP 1 and CP 2 runs
+see the same packed rows. Loss every 40 steps:
+
+| Step | DP 2, `math` | CP 2 × DP 2, `math` | DP 2, `sdpa` | CP 2 × DP 2, `sdpa` |
+| --- | --- | --- | --- | --- |
+| 40 | 9.9214 | 9.9213 | 9.9213 | 9.9213 |
+| 80 | 8.3671 | 8.3671 | 8.3671 | 8.3671 |
+| 120 | 7.1024 | 7.1024 | 7.1024 | 7.1024 |
+| 160 | 6.8852 | 6.8852 | 6.8853 | 6.8852 |
+| 200 | 6.8514 | 6.8514 | 6.8514 | 6.8515 |
+
+All four agree to 1e-4 at every logged step. CP 2 splits each document
+over two ranks and gathers it back for attention, and the global batch is
+the same, so it computes the same function as CP 1 and only the rounding
+differs. TP 2 + SP × DP 2 on the same data ends at 6.8810, about 0.03 higher.
+An offset shows with packing off too (10.7636 against 10.6852 at
+step 20), so it is TP's different initial weights, as in phase 2.
+
+**Throughput**, global tokens per second, as a sanity check only:
+
+| Run | `math` | `sdpa` |
+| --- | --- | --- |
+| DP 2, 2 GPUs | 275k | 295k |
+| CP 2 × DP 2, 4 GPUs | 244k | 249k |
+
+CP 2 on twice the GPUs is slower than CP 1. At `S = 256` the model is
+small enough that the all-gathers and the dense `(S/cp) × S` masked
+attention cost more than the halved per-rank work saves; `sdpa` also
+loses the varlen kernels under CP. CP is for sequences too long for one
+GPU, which phase 7 measures.
 
 ---
 

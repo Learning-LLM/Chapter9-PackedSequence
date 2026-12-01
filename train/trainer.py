@@ -31,7 +31,7 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader, DistributedSampler
 
 from model import parallel_state as mpu
-from model.context_parallel import get_batch_on_this_cp_rank
+from model.context_parallel import get_batch_on_this_cp_rank, get_packed_batch_on_this_cp_rank
 from model.moe import MoEAuxLossAutoScaler, collect_aux_losses_for_logging
 from model.nvtx import nvtx_range
 from model.packed_seq_params import PackedSeqParams
@@ -438,11 +438,19 @@ def _train_single_stage(
                     packed_seq_params = None
                     if packed:
                         position_ids, cu_seqlens = (t.to(device, non_blocking=True) for t in batch[2:])
-                        packed_seq_params = PackedSeqParams(cu_seqlens, position_ids)
+                        # Under CP: every document split in zigzag order, (B, S) -> (B, S/cp).
+                        input_ids, labels, position_ids = get_packed_batch_on_this_cp_rank(
+                            cu_seqlens, input_ids, labels, position_ids
+                        )
+                        packed_seq_params = PackedSeqParams(
+                            cu_seqlens, position_ids, cp_size, mpu.get_context_parallel_rank()
+                        )
+                        # After the split: each CP rank counts its own targets.
                         num_targets, num_targets_work = count_global_targets(labels, IGNORE_INDEX)
-                    # Under CP: this rank's zigzag S/cp tokens, (B, S) -> (B, S/cp).
-                    input_ids = get_batch_on_this_cp_rank(input_ids)
-                    labels = get_batch_on_this_cp_rank(labels)
+                    else:
+                        # Under CP: this rank's zigzag S/cp tokens, (B, S) -> (B, S/cp).
+                        input_ids = get_batch_on_this_cp_rank(input_ids)
+                        labels = get_batch_on_this_cp_rank(labels)
 
                 lr = _lr_at(step, args)
                 _set_lr(optimizer, lr)
