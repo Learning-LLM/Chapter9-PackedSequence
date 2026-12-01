@@ -398,10 +398,30 @@ def _train_single_stage(
     aux_scale = torch.full((), float(cp_size), device=device)
     MoEAuxLossAutoScaler.set_loss_scale(aux_scale)
 
+    cp_rank = mpu.get_context_parallel_rank()
+
+    def unpacked_step(input_ids, labels):
+        return (_cross_entropy(model(input_ids), labels),)
+
+    def packed_step(input_ids, labels, position_ids, cu_seqlens):
+        """``(loss, loss_sum)`` of a packed batch already split for this CP rank.
+
+        Shared by the eager step and the CUDA graph, which captures it with
+        static buffers as its arguments.
+        """
+        packed_seq_params = PackedSeqParams(cu_seqlens, position_ids, cp_size, cp_rank)
+        # After the split: each CP rank counts its own targets. The
+        # all-reduce overlaps the forward.
+        num_targets, num_targets_work = count_global_targets(labels, IGNORE_INDEX)
+        logits = model(input_ids, packed_seq_params=packed_seq_params)
+        loss_sum = cross_entropy_sum(logits, labels)
+        if num_targets_work is not None:
+            num_targets_work.wait()
+        return per_token_loss(loss_sum, num_targets), loss_sum
+
     graphed = (
         GraphedForwardBackward(
-            model,
-            _cross_entropy,
+            packed_step if packed else unpacked_step,
             amp_dtype=amp_dtype,
             amp_enabled=amp_enabled,
             warmup_steps=args.cuda_graph_warmup_steps,
@@ -435,22 +455,18 @@ def _train_single_stage(
                 with nvtx_range("data-to-device"):
                     input_ids = batch[0].to(device, non_blocking=True)
                     labels = batch[1].to(device, non_blocking=True)
-                    packed_seq_params = None
                     if packed:
                         position_ids, cu_seqlens = (t.to(device, non_blocking=True) for t in batch[2:])
                         # Under CP: every document split in zigzag order, (B, S) -> (B, S/cp).
                         input_ids, labels, position_ids = get_packed_batch_on_this_cp_rank(
                             cu_seqlens, input_ids, labels, position_ids
                         )
-                        packed_seq_params = PackedSeqParams(
-                            cu_seqlens, position_ids, cp_size, mpu.get_context_parallel_rank()
-                        )
-                        # After the split: each CP rank counts its own targets.
-                        num_targets, num_targets_work = count_global_targets(labels, IGNORE_INDEX)
+                        step_inputs = (input_ids, labels, position_ids, cu_seqlens)
                     else:
                         # Under CP: this rank's zigzag S/cp tokens, (B, S) -> (B, S/cp).
                         input_ids = get_batch_on_this_cp_rank(input_ids)
                         labels = get_batch_on_this_cp_rank(labels)
+                        step_inputs = (input_ids, labels)
 
                 lr = _lr_at(step, args)
                 _set_lr(optimizer, lr)
@@ -466,7 +482,8 @@ def _train_single_stage(
                 if graphed is not None:
                     # Forward, loss and backward: eager while warming up, then
                     # captured once, then a single graph launch per step.
-                    loss = graphed(input_ids, labels)
+                    # Once captured, these are the graph's static outputs.
+                    outputs = graphed(*step_inputs)
                 else:
                     with nvtx_range("forward"):
                         with torch.amp.autocast(
@@ -474,14 +491,10 @@ def _train_single_stage(
                         ):
                             # input_ids: (B, S)  ->  logits: (B, S, V)
                             # B = batch size, S = seq_len, V = vocab_size
-                            logits = model(input_ids, packed_seq_params=packed_seq_params)
-                            if packed:
-                                loss_sum = cross_entropy_sum(logits, labels)
-                                if num_targets_work is not None:
-                                    num_targets_work.wait()
-                                loss = per_token_loss(loss_sum, num_targets)
-                            else:
-                                loss = _cross_entropy(logits, labels)
+                            outputs = packed_step(*step_inputs) if packed else unpacked_step(*step_inputs)
+                loss = outputs[0]
+                if packed:
+                    loss_sum = outputs[1]
 
                 # The MoE aux loss is not added to `loss`; its gradient is injected
                 # during backward by MoEAuxLossAutoScaler. The scale it injects must

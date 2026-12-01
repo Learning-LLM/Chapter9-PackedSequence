@@ -79,6 +79,10 @@ attention in PyTorch and keeps everything else as close to Megatron as it can.
   - [Training runs](#training-runs-2)
 - [Phase 5 — MoE under packing](#phase-5--moe-under-packing)
 - [Phase 6 — CUDA graphs](#phase-6--cuda-graphs)
+  - [What the graph sees](#what-the-graph-sees)
+  - [One step function, eager and captured](#one-step-function-eager-and-captured)
+  - [Checking it](#checking-it-5)
+  - [Throughput](#throughput)
 - [Phase 7 — Benchmarks](#phase-7--benchmarks)
 - [Phase 8 — Documentation](#phase-8--documentation)
 - [Background: chapter 8](#background-chapter-8)
@@ -99,7 +103,7 @@ how it will be checked.
 | [3](#phase-3--per-document-zigzag-and-all_gather) | Context parallelism: every document split in zigzag order; `all_gather` attention with a document mask, as the reference | ✅ done |
 | [4](#phase-4--per-document-ring-attention-p2p) | `p2p` ring attention with chapter 8's block rules applied per document, in `math` and fused form | ✅ done |
 | [5](#phase-5--moe-under-packing) | MoE under packing: padding routed but kept out of the aux and z-losses, the router statistics over the whole batch | ✅ done |
-| [6](#phase-6--cuda-graphs) | `--cuda-graph` with packed inputs | planned |
+| [6](#phase-6--cuda-graphs) | `--cuda-graph` with packed inputs | ✅ done |
 | [7](#phase-7--benchmarks) | Packed against unpacked: attention work saved, throughput, long sequences with many documents | planned |
 | [8](#phase-8--documentation) | Final pass over this README | planned |
 
@@ -296,8 +300,10 @@ Packing adds no RNG stream, but three things matter:
 * Document ids and half indices are computed inside the graph from those
   buffers, with `searchsorted` and `arange`. Not with `repeat_interleave`
   without `output_size`, which syncs with the host.
-* `N` lives in a static scalar updated in place before each replay, like
-  the aux-loss scale.
+* `N` is counted inside the graph from the static labels, and its
+  all-reduce is captured with the rest
+  ([phase 6](#phase-6--cuda-graphs) changed this from the original plan of
+  a static scalar filled before each replay).
 * `max_seqlen` is a Python constant, so no per-step integer is baked into
   the graph.
 
@@ -1604,9 +1610,147 @@ packing's own cost.
 
 ## Phase 6 — CUDA graphs
 
-*Planned.* `--cuda-graph` with packed inputs: static buffers for `labels`,
-`position_ids` and `cu_seqlens`, the document tables built inside the graph,
-and `N` in a static scalar. Checked by eager against graph training runs.
+`--cuda-graph` now works with `--packed-sequences`, in every layout that
+chapter 8 graphs: DP, TP + SP, CP with `all_gather` or `p2p`, and MoE with
+either graph-capable dispatcher. On both backends and in fp32, a graphed
+run's logged losses match the eager run's to every printed digit.
+The graph speeds the packed step up 1.75–2.3× on this model.
+
+```bash
+torchrun --standalone --nproc-per-node 4 -m train.train \
+    --packed-sequences --attention-backend sdpa --dropout 0 \
+    --context-parallel-size 2 --cuda-graph
+```
+
+What changed, by file:
+
+| File | Change |
+| --- | --- |
+| [`train/cuda_graph.py`](train/cuda_graph.py) | `GraphedForwardBackward` takes a step function and any tuple of static inputs and outputs, not just `(input_ids, labels) → loss` |
+| [`train/trainer.py`](train/trainer.py) | `packed_step`: the packed forward and per-token loss, shared by the eager step and the graph |
+| [`train/train.py`](train/train.py) | The `--cuda-graph` refusal removed |
+
+Chapter 8's own graph checks still apply on top: dropout 0, bf16 or fp32,
+a grad sync that does not fire from backward hooks, and for MoE grouped
+GEMM with compiled routing or drop-and-pad.
+
+### What the graph sees
+
+A captured graph replays the kernels it recorded, reading the same
+addresses with the same shapes, and nothing in it may read a value back
+to the host ([chapter 8](optimization5-CudaGraphs.md)). For packing that
+means:
+
+* **Four static inputs.** `input_ids`, `labels`, `position_ids` and
+  `cu_seqlens` are copied into the graph's buffers before each replay.
+  The trainer splits the batch for CP first, so the graph sees this rank's
+  `(B, S/cp)` tokens and the full row's boundaries. The dataset pads
+  every row's `cu_seqlens` to one width for the whole run
+  ([ghost documents](#cu_seqlens-and-ghost-documents)), so the copy always
+  fits.
+* **The tables are built inside the graph.** `PackedSeqParams` is created
+  inside the step, from the static buffers. Every table it derives (the
+  flat varlen boundaries, the `all_gather` mask, the zigzag indices, the
+  ring's half indices and masks, the memory-efficient kernel's
+  log-sum-exp positions) is computed by kernels the graph recorded, so
+  every replay rebuilds them from that step's boundaries. They are all
+  `searchsorted`, `gather`, `arange` and comparisons with static shapes,
+  and `max_seqlen` is a Python int, so nothing syncs.
+* **The target count is inside the graph too.** The plan was to fill `N`
+  into a static scalar before each replay. Counting inside the step is
+  simpler and keeps the eager overlap: the count comes from the static
+  labels, and its asynchronous all-reduce over DP × CP is captured like
+  any other NCCL collective. `wait()` becomes a dependency of the loss in
+  the graph, and the replay overlaps the all-reduce with the forward.
+* **Two static outputs.** The step returns `(loss, loss_sum)`. The
+  trainer's logging reads `loss_sum` after each replay, before the next
+  one overwrites it, which the stream order guarantees.
+
+The varlen kernels capture as [phase 0](#phase-0--kernel-feasibility)
+found. cuDNN and flash replay correctly when the boundary values change.
+The memory-efficient kernel of the fp32 runs captures too, and its
+log-sum-exp conversions in the ring are static-shaped gathers and
+scatters. The router's padding mask is computed from the static
+`input_ids`, and its whole-batch statistics are an on-device all-reduce
+([phase 5](#phase-5--moe-under-packing)), so MoE needed nothing new.
+
+### One step function, eager and captured
+
+`GraphedForwardBackward` used to take the model and a loss function and
+hard-code `(input_ids, labels)` as its inputs. It now takes a step
+function, `step(*inputs) → (loss, *outputs)`, and keeps one static buffer
+per input and per output. It still adds autocast and the backward, and
+the warmup, capture and replay logic is unchanged. The trainer has two
+step functions: chapter 8's `unpacked_step`, and
+
+```python
+def packed_step(input_ids, labels, position_ids, cu_seqlens):
+    packed_seq_params = PackedSeqParams(cu_seqlens, position_ids, cp_size, cp_rank)
+    num_targets, num_targets_work = count_global_targets(labels, IGNORE_INDEX)
+    logits = model(input_ids, packed_seq_params=packed_seq_params)
+    loss_sum = cross_entropy_sum(logits, labels)
+    if num_targets_work is not None:
+        num_targets_work.wait()
+    return per_token_loss(loss_sum, num_targets), loss_sum
+```
+
+The eager step calls the same function, so the graph and eager runs
+execute the same code. In earlier phases the eager step built
+`PackedSeqParams` and started the count during the host-to-device copy;
+they now start a few calls later, at the top of the forward.
+
+### Checking it
+
+Each configuration trained 60 steps eagerly and 60 steps with
+`--cuda-graph` (3 eager warmup steps, then capture, then 56 replays),
+from the same seed, on wikitext with `--seq-len 256` and batch 8 per DP
+rank. In every packed configuration, the loss logged every 10 steps is
+the same in both runs to all printed digits, and so is the perplexity
+(and the aux loss with MoE):
+
+| Layout | Backend | Loss at step 60, eager and graph |
+| --- | --- | --- |
+| DP 2 | `sdpa` (cuDNN varlen) | 9.0237 |
+| DP 2 | `math` | 9.0236 |
+| DP 2, `--no-amp` | `sdpa` (memory-efficient varlen) | 9.0233 |
+| TP 2 + SP × DP 2 | `sdpa` | 9.0332 |
+| CP 2 × DP 2, `p2p` | `sdpa` (fused ring) | 9.0351 |
+| CP 2 × DP 2, `p2p` | `math` | 9.0351 |
+| CP 2 × DP 2, `all_gather` | `sdpa` | 9.0351 |
+| DP 2, MoE 4 experts, all-gather dispatcher, compiled routing | `sdpa` | 8.9349 (aux 1.0138) |
+| TP 2 + SP × DP 2, MoE, all-to-all drop-and-pad | `sdpa` | 9.0956 (aux 1.0091) |
+| CP 2 × DP 2 `p2p`, MoE, all-to-all drop-and-pad | `sdpa` | 8.9428 (aux 1.0104) |
+
+The unpacked chapter 8 run, for comparison, matches eager in the loss
+but differs in the fifth digit of the perplexity. Packing did not change
+that path.
+
+**Why an exact match matters here.** Every replay after the capture uses
+a different batch, with different boundaries. If any table were frozen
+at capture, those steps would attend over the wrong documents. A
+negative control (a one-off script, not part of the repo) shows that
+would be visible: with `PackedSeqParams` always given the first batch's
+`cu_seqlens`, the run leaves the true curve at once and ends at 9.0776
+instead of 9.0237 (DP 2, `sdpa`), eager and graphed alike. A graph that
+replayed stale boundaries could not have matched the eager run to every
+digit.
+
+### Throughput
+
+Global tokens per second over the last 20 of 100 steps, `sdpa`, as a
+sanity check; phase 7 benchmarks properly:
+
+| Run | Eager | `--cuda-graph` | Speed-up |
+| --- | --- | --- | --- |
+| DP 2 | 298k | 522k | 1.75× |
+| CP 2 × DP 2, `p2p` | 216k | 488k | 2.26× |
+| TP 2 + SP × DP 2, MoE all-to-all drop-and-pad | 150k | 349k | 2.32× |
+
+On this model the packed step is bound by kernel launches. Packing adds
+many small kernels per layer and per step: the boundary tables, the
+varlen flattening copies, the ring's gathers and scatters, the target
+count. The graph submits all of them with one launch. Whether the gain
+holds at long sequences, where attention dominates, is for phase 7.
 
 ---
 

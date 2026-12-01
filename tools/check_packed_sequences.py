@@ -37,6 +37,16 @@ reference's own (chapter 8's criterion)::
         --tensor-model-parallel-size 2 --sequence-parallel --attention-backend sdpa
     torchrun --standalone --nproc-per-node 4 -m tools.check_packed_sequences \\
         --context-parallel-size 2 --cp-comm-type p2p
+    torchrun --standalone --nproc-per-node 4 -m tools.check_packed_sequences \\
+        --tensor-model-parallel-size 2 --sequence-parallel \\
+        --num-moe-experts 4 --moe-token-dispatcher-type alltoall
+
+With ``--num-moe-experts`` every document also ends in a few padding
+tokens, and the router's aux loss and z-loss, which belong to the whole
+batch rather than to one document, are computed in the reference once over
+all of the replica's real tokens. The logged aux losses are compared too.
+Top-k choices are recorded in fp32 and replayed in bf16 (as in
+:mod:`tools.check_context_parallel`) unless ``--no-pin-routing``. EP is 1.
 
 ``--break`` feeds the packed model something deliberately wrong, to show the
 check catches it:
@@ -51,6 +61,11 @@ check catches it:
   counts the whole row's and the count is ``cp`` times too large;
 * ``halves`` (CP ``p2p``) — the ring's half-blocks are the halves of the row,
   as in chapter 8, rather than the early and late half of every document;
+* ``padding`` (MoE) — the router ignores the padding mask, so padding counts
+  in its aux loss and z-loss;
+* ``zmean`` (MoE, with a stats group: CP, or the all-to-all dispatcher under
+  TP) — Megatron's z-loss, each rank's mean over its own real tokens divided
+  by the group size, rather than the mean over the group's real tokens;
 * ``positions`` — each token's position is its index in the full row instead
   of restarting at every document (under CP, the zigzag split of
   ``arange(seq_len)``, not each rank's ``arange(seq_len / cp)``). This
@@ -74,16 +89,19 @@ import torch
 import torch.distributed as dist
 
 from model import parallel_state as mpu
-from model.config import ATTENTION_BACKENDS, CP_COMM_TYPES, TransformerConfig
+from model.config import ATTENTION_BACKENDS, CP_COMM_TYPES, MOE_TOKEN_DISPATCHER_TYPES, TransformerConfig
 from model.context_parallel import get_packed_batch_on_this_cp_rank
+from model.moe import MoEAuxLossAutoScaler, TopKRouter, collect_aux_losses_for_logging, moe_utils
 from model.packed_seq_params import PackedSeqParams
 from model.random import model_parallel_manual_seed
 from model.transformer import Transformer
+from tools.check_context_parallel import _PinnedTopK
 from train.dataset import IGNORE_INDEX
 from train.distributed import GRAD_SYNC_IMPLS, count_global_targets, sync_gradients, zero_gradients
 from train.trainer import cross_entropy_sum, per_token_loss
 
 VOCAB = 512
+PAD = VOCAB - 1  # packed mode's own padding id; never drawn as a real token
 D_MODEL = 64
 NUM_HEADS = 4
 NUM_LAYERS = 2
@@ -92,7 +110,7 @@ SEED = 1234
 FP32_TOLERANCE = 2e-5
 BF16_SLACK = 2.0
 BF16_FLOOR = 1e-3
-BREAKS = ("leak", "boundary", "mean", "keys", "count", "halves", "positions")
+BREAKS = ("leak", "boundary", "mean", "keys", "count", "halves", "padding", "zmean", "positions")
 
 
 def _parse_args() -> argparse.Namespace:
@@ -120,10 +138,33 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--grad-sync-impl", choices=GRAD_SYNC_IMPLS, default="serial")
     parser.add_argument("--break", dest="break_", choices=BREAKS, default=None)
     parser.add_argument("--verbose", action="store_true", help="Print every tensor's bf16 errors (rank 0).")
+    moe = parser.add_argument_group("MoE (every layer, dropless, EP = 1)")
+    moe.add_argument("--num-moe-experts", type=int, default=None)
+    moe.add_argument(
+        "--moe-token-dispatcher-type", choices=MOE_TOKEN_DISPATCHER_TYPES, default="allgather"
+    )
+    moe.add_argument("--moe-router-topk", type=int, default=2)
+    moe.add_argument("--moe-aux-loss-coeff", type=float, default=0.1)
+    moe.add_argument("--moe-z-loss-coeff", type=float, default=0.01)
+    moe.add_argument(
+        "--no-pin-routing",
+        action="store_true",
+        help="Let bf16 pick its own experts instead of replaying fp32's (see _PinnedTopK).",
+    )
     return parser.parse_args()
 
 
-def _config(args, cp: int) -> TransformerConfig:
+def _config(args, cp: int, reference: bool = False) -> TransformerConfig:
+    """The reference's router adds no losses of its own: they are computed over all its documents at once."""
+    moe = {}
+    if args.num_moe_experts is not None:
+        moe = dict(
+            num_moe_experts=args.num_moe_experts,
+            moe_token_dispatcher_type=args.moe_token_dispatcher_type,
+            moe_router_topk=args.moe_router_topk,
+            moe_aux_loss_coeff=0.0 if reference else args.moe_aux_loss_coeff,
+            moe_z_loss_coeff=0.0 if reference else args.moe_z_loss_coeff,
+        )
     return TransformerConfig(
         vocab_size=VOCAB,
         max_seq_len=args.seq_len,
@@ -132,11 +173,13 @@ def _config(args, cp: int) -> TransformerConfig:
         num_layers=NUM_LAYERS,
         d_ff=D_FF,
         dropout=0.0,
+        pad_token_id=PAD,
         tensor_model_parallel_size=args.tensor_model_parallel_size,
         sequence_parallel=args.sequence_parallel,
         context_parallel_size=cp,
         cp_comm_type=args.cp_comm_type,
         attention_backend=args.attention_backend,
+        **moe,
     )
 
 
@@ -185,10 +228,14 @@ def _batch(args, multiple: int, device):
     width = max(len(r) for r in rows) + 2  # at least one ghost document in every row
 
     input_ids = torch.randint(0, VOCAB, (args.batch_size, seq_len), generator=generator)
+    input_ids[input_ids == PAD] = 0
     labels = torch.randint(0, VOCAB, (args.batch_size, seq_len), generator=generator)
     labels[torch.rand(labels.shape, generator=generator) < 0.15] = IGNORE_INDEX
     position_ids = torch.empty_like(input_ids)
     cu_seqlens = torch.full((args.batch_size, width), seq_len, dtype=torch.int32)
+    # With MoE, documents end in 0-3 padding tokens, as the dataset pads them
+    # to the pad multiple; padding is never a target, nor is the token before it.
+    padding = torch.Generator().manual_seed(SEED + 7 + 1000 * mpu.get_data_parallel_rank())
     documents = []
     for b, lengths in enumerate(rows):
         start, spans = 0, []
@@ -196,6 +243,10 @@ def _batch(args, multiple: int, device):
             cu_seqlens[b, i] = start
             position_ids[b, start : start + n] = torch.arange(n)
             labels[b, start + n - 1] = IGNORE_INDEX  # the last token's successor is another document
+            if args.num_moe_experts is not None:
+                p = int(torch.randint(0, min(n - 1, 3) + 1, (1,), generator=padding))
+                input_ids[b, start + n - p : start + n] = PAD
+                labels[b, start + n - p - 1 : start + n] = IGNORE_INDEX
             spans.append((start, start + n))
             start += n
         documents.append(spans)
@@ -233,28 +284,84 @@ def _row_halves(params):
     return early, late, params.local_document_ids.gather(1, early)
 
 
+_route = TopKRouter.forward
+
+
+def _route_ignoring_padding(router, x, padding_mask=None):
+    """``--break padding``: the router counts padding in its losses like a real token."""
+    return _route(router, x, None)
+
+
+def _z_loss_mean_of_means(router, logits, valid):
+    """``--break zmean``: each rank's mean over its own real tokens, divided by the group size (Megatron's)."""
+    if not (router.z_loss_coeff and router.training):
+        return logits
+    z_loss = moe_utils.z_loss_func(logits, router.z_loss_coeff / router.stats_group_size, valid)
+    return MoEAuxLossAutoScaler.apply(logits, z_loss)
+
+
 _BREAK_PATCHES = {
-    "keys": ("key_indices", _keys_in_sequence_order),
-    "halves": ("half_indices", property(_row_halves)),
+    "keys": (PackedSeqParams, "key_indices", _keys_in_sequence_order),
+    "halves": (PackedSeqParams, "half_indices", property(_row_halves)),
+    "padding": (TopKRouter, "forward", _route_ignoring_padding),
+    "zmean": (TopKRouter, "_apply_z_loss", _z_loss_mean_of_means),
 }
 
 
-class _PatchPackedSeqParams:
-    """Swap one member of :class:`PackedSeqParams` for a ``--break``, and put it back."""
+class _Patch:
+    """Swap one class member for a ``--break``, and put it back."""
 
-    def __init__(self, name, value):
-        self.name, self.value = name, value
+    def __init__(self, owner, name, value):
+        self.owner, self.name, self.value = owner, name, value
 
     def __enter__(self):
-        self.original = PackedSeqParams.__dict__[self.name]
-        setattr(PackedSeqParams, self.name, self.value)
+        self.original = self.owner.__dict__[self.name]
+        setattr(self.owner, self.name, self.value)
 
     def __exit__(self, *exc):
-        setattr(PackedSeqParams, self.name, self.original)
+        setattr(self.owner, self.name, self.original)
 
 
-def _run_packed(model, local, cu_seqlens, dtype, args, num_targets):
-    """This rank's share of the packed rows; returns logits, the replica's loss sum, synced grads."""
+class _Pinned:
+    """Route through a :class:`_PinnedTopK` (``None``: route freely)."""
+
+    def __init__(self, pinned):
+        self.pinned = pinned
+
+    def __enter__(self):
+        if self.pinned is not None:
+            moe_utils.torch = self.pinned
+
+    def __exit__(self, *exc):
+        moe_utils.torch = torch
+
+
+def _union_router_losses(router, x, valid, args):
+    """One router's aux loss and z-loss over all of the replica's real tokens at once, and the aux value logged.
+
+    ``x`` is everything the reference's router saw, document after document,
+    ``valid`` its real tokens. Both losses are sums over tokens, so the order
+    of the documents does not matter. Under sequence-partitioned routing each
+    TP rank holds its shards of the documents, and the statistics are summed
+    over the router's group exactly as the router itself sums them.
+    """
+    logits = router.gating(x)
+    scores, routing_map = moe_utils.compute_aux_loss_scores(logits, router.topk, router.score_function, valid)
+    stats = torch.cat([routing_map.sum(dim=0).float(), scores.detach().sum(dim=0), valid.sum().float().view(1)])
+    if router.stats_group is not None:
+        dist.all_reduce(stats, group=router.stats_group)
+    experts = router.num_experts
+    counts, probs, num_valid = stats[:experts], stats[experts : 2 * experts], stats[-1]
+    num_tokens = counts.sum() / router.topk
+    common = dict(tokens_per_expert=counts, total_num_tokens=num_tokens, topk=router.topk, num_experts=experts)
+    aux = moe_utils.switch_load_balancing_loss_func(probs=scores, moe_aux_loss_coeff=args.moe_aux_loss_coeff, **common)
+    logged = moe_utils.switch_load_balancing_loss_func(probs=probs.unsqueeze(0), moe_aux_loss_coeff=1.0, **common)
+    z_loss = moe_utils.z_loss_func(logits, args.moe_z_loss_coeff, valid, num_valid)
+    return aux + z_loss, logged
+
+
+def _run_packed(model, local, cu_seqlens, dtype, args, num_targets, pinned=None):
+    """This rank's share of the packed rows: logits, the replica's loss sum, synced grads, logged aux losses."""
     input_ids, labels, position_ids = local
     if args.break_ == "leak":
         cu_seqlens = torch.full_like(cu_seqlens, args.seq_len)
@@ -270,11 +377,14 @@ def _run_packed(model, local, cu_seqlens, dtype, args, num_targets):
     )
     optimizer = torch.optim.SGD(model.parameters(), lr=0.0)
     zero_gradients(model, optimizer, args.grad_sync_impl)
-    patch = _PatchPackedSeqParams(*_BREAK_PATCHES[args.break_]) if args.break_ in _BREAK_PATCHES else None
+    # The trainer's aux-loss backward scale under CP (see MoEAuxLossAutoScaler).
+    MoEAuxLossAutoScaler.set_loss_scale(torch.tensor(float(params.context_parallel_size), device=input_ids.device))
+    collect_aux_losses_for_logging()
+    patch = _Patch(*_BREAK_PATCHES[args.break_]) if args.break_ in _BREAK_PATCHES else None
     if patch:
         patch.__enter__()
     try:
-        with torch.autocast("cuda", dtype=dtype, enabled=dtype != torch.float32):
+        with _Pinned(pinned), torch.autocast("cuda", dtype=dtype, enabled=dtype != torch.float32):
             logits = model(input_ids, packed_seq_params=params)
             loss_sum = cross_entropy_sum(logits.float(), labels)
         if args.break_ == "mean":
@@ -289,34 +399,63 @@ def _run_packed(model, local, cu_seqlens, dtype, args, num_targets):
     sync_gradients(model, impl=args.grad_sync_impl)
     replica_loss_sum = loss_sum.detach().clone()
     dist.all_reduce(replica_loss_sum, group=mpu.get_context_parallel_group())
-    return logits.detach().float(), replica_loss_sum, _grads(model)
+    aux = collect_aux_losses_for_logging()
+    aux = torch.stack(aux).float() if aux else None
+    return logits.detach().float(), replica_loss_sum, _grads(model), aux
 
 
-def _run_reference(model, batch, dtype, num_targets):
+def _run_reference(model, batch, dtype, num_targets, args, pinned=None):
     """Each document alone. Gradients summed over DP, not averaged: they are already the answer.
 
     The CP ranks of a replica all run the same whole documents, so the sum is
     over DP only. Only the sequence-parallel sum over TP is applied besides,
     since that is part of computing a gradient rather than averaging replicas.
+
+    With MoE the router's aux loss and z-loss belong to the whole replica's
+    batch, not to one document: every router input is kept, and both losses
+    are computed once over all the real tokens (:func:`_union_router_losses`).
+    The trainer averages them over DP, so they enter the loss divided by
+    ``dp``. Returns ``(logits, loss sum, grads, logged aux losses)``.
     """
     input_ids, labels, _, _, documents = batch
     optimizer = torch.optim.SGD(model.parameters(), lr=0.0)
     zero_gradients(model, optimizer, "serial")
+    routers = [m for m in model.modules() if isinstance(m, TopKRouter)]
+    seen = {router: [] for router in routers}
+    hooks = [r.register_forward_hook(lambda m, inputs, _out: seen[m].append(inputs[0])) for r in routers]
+    valid = []
     logits = torch.empty(*input_ids.shape, VOCAB, device=input_ids.device)
     loss_sum = torch.zeros((), device=input_ids.device)
-    with torch.autocast("cuda", dtype=dtype, enabled=dtype != torch.float32):
-        for b, spans in enumerate(documents):
-            for start, end in spans:
-                doc_logits = model(input_ids[b : b + 1, start:end])
-                logits[b, start:end] = doc_logits[0].float()
-                loss_sum = loss_sum + cross_entropy_sum(doc_logits.float(), labels[b : b + 1, start:end])
-    (loss_sum / num_targets).backward()
+    side_loss, logged = torch.zeros((), device=input_ids.device), []
+    try:
+        with _Pinned(pinned), torch.autocast("cuda", dtype=dtype, enabled=dtype != torch.float32):
+            for b, spans in enumerate(documents):
+                for start, end in spans:
+                    doc = input_ids[b : b + 1, start:end]
+                    doc_logits = model(doc)
+                    logits[b, start:end] = doc_logits[0].float()
+                    loss_sum = loss_sum + cross_entropy_sum(doc_logits.float(), labels[b : b + 1, start:end])
+                    valid.append(doc != PAD)
+            if routers:
+                if routers[0].sequence_partitioned:
+                    tp = mpu.get_tensor_model_parallel_world_size()
+                    valid = [v.chunk(tp, dim=1)[mpu.get_tensor_model_parallel_rank()] for v in valid]
+                valid = torch.cat([v.reshape(-1) for v in valid])
+                for router in routers:
+                    loss, value = _union_router_losses(router, torch.cat(seen[router]), valid, args)
+                    side_loss = side_loss + loss
+                    logged.append(value)
+    finally:
+        for hook in hooks:
+            hook.remove()
+    (loss_sum / num_targets + side_loss / mpu.get_data_parallel_world_size()).backward()
     if mpu.sequence_parallel_is_enabled():
         for param in model.parameters_for_sequence_parallel_allreduce():
             dist.all_reduce(param.grad, group=mpu.get_tensor_model_parallel_group())
     for param in model.parameters():
         dist.all_reduce(param.grad, group=mpu.get_data_parallel_group())
-    return logits.detach(), loss_sum.detach(), _grads(model)
+    aux = torch.stack(logged).float() if logged else None
+    return logits.detach(), loss_sum.detach(), _grads(model), aux
 
 
 def _check_split(cu_seqlens, seq_len, device, failures) -> None:
@@ -360,35 +499,45 @@ def _check(args, device, failures) -> None:
     else:
         packed_targets = num_targets
 
-    reference = _build(_config(args, 1), device)
+    reference = _build(_config(args, 1, reference=True), device)
     model = _build(_config(args, cp), device)
     for (name, p), (_, q) in zip(model.named_parameters(), reference.named_parameters()):
         if not torch.equal(p, q):
             failures.append(f"init: '{name}' differs from the reference")
             return
 
-    def run_both(dtype):
-        ref_logits, *ref_rest = _run_reference(reference, batch, dtype, num_targets)
+    def run_both(dtype, pins=(None, None)):
+        ref_logits, *ref_rest = _run_reference(reference, batch, dtype, num_targets, args, pins[0])
         # The reference's logits at this rank's tokens, to line up with the packed model's.
         ref = (ref_logits.gather(1, held.unsqueeze(-1).expand(-1, -1, VOCAB)), *ref_rest)
-        return ref, _run_packed(model, local, cu_seqlens, dtype, args, packed_targets)
+        return ref, _run_packed(model, local, cu_seqlens, dtype, args, packed_targets, pins[1])
 
     def errors(actual, exact, err=_max_rel_err):
-        logits, loss_sum, grads = actual
-        exact_logits, exact_loss_sum, exact_grads = exact
-        return {
+        logits, loss_sum, grads, aux = actual
+        exact_logits, exact_loss_sum, exact_grads, exact_aux = exact
+        found = {
             "logits": err(logits, exact_logits),
             "loss": abs(loss_sum.item() - exact_loss_sum.item()) / abs(exact_loss_sum.item()),
             **{name: err(grads[name], g) for name, g in exact_grads.items()},
         }
+        if exact_aux is not None:
+            # Logged per MoE layer: the whole replica batch's aux loss, real tokens only.
+            found["aux loss (logged)"] = err(aux, exact_aux)
+        return found
 
-    exact, packed_fp32 = run_both(torch.float32)
+    pin = args.num_moe_experts is not None and not args.no_pin_routing
+    records = (_PinnedTopK(), _PinnedTopK()) if pin else (None, None)
+    exact, packed_fp32 = run_both(torch.float32, records)
     fp32_errors = errors(packed_fp32, exact)
     for name, err in fp32_errors.items():
         if not err <= FP32_TOLERANCE:  # NaN fails too
             failures.append(f"[float32] {name}: max rel err {err:.2e} > {FP32_TOLERANCE:.0e}")
 
-    ref_bf16, packed_bf16 = run_both(torch.bfloat16)
+    replays = tuple(_PinnedTopK(r.choices) for r in records) if pin else (None, None)
+    ref_bf16, packed_bf16 = run_both(torch.bfloat16, replays)
+    for r in replays:
+        if r is not None and r.choices:
+            failures.append(f"[bfloat16] {len(r.choices)} pinned top-k choices were not replayed")
     ref_errors = errors(ref_bf16, exact, _norm_rel_err)
     packed_errors = errors(packed_bf16, exact, _norm_rel_err)
     ratios = {name: packed_errors[name] / max(ref_errors[name], BF16_FLOOR) for name in packed_errors}
@@ -444,6 +593,11 @@ def main() -> None:
                 + (f"comm={args.cp_comm_type} " if args.context_parallel_size > 1 else "")
                 + f"attn={args.attention_backend} S={args.seq_len} grad_sync={args.grad_sync_impl}"
                 + (" cudnn_sdpa=off" if args.no_cudnn_sdpa else "")
+                + (
+                    f" moe={args.num_moe_experts}x top{args.moe_router_topk} {args.moe_token_dispatcher_type}"
+                    if args.num_moe_experts
+                    else ""
+                )
                 + (f" BREAK={args.break_}" if args.break_ else ""),
                 flush=True,
             )

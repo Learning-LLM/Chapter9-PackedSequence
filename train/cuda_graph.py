@@ -42,6 +42,22 @@ Context parallelism fits these rules without changes to the graph itself:
   dependency. The warmup steps make the first ring hop, which is where NCCL
   sets up its point-to-point connections. Doing that mid-capture would fail.
 
+Packed sequences add three per-step inputs and one per-step reduction:
+
+* ``position_ids`` and the fixed-width ``cu_seqlens`` are static inputs like
+  ``input_ids`` and ``labels``. The dataset pads every row's ``cu_seqlens``
+  to the same width with zero-length documents, so the copy always fits.
+* :class:`~model.packed_seq_params.PackedSeqParams` is built *inside* the
+  step from those buffers, so every table derived from the boundaries (the
+  varlen boundaries, the all-gather mask, the ring's half indices) is
+  recomputed by the graph on every replay, from that step's batch. All of
+  them are ``searchsorted``, ``gather`` and ``arange`` with static shapes,
+  and ``max_seqlen`` is a Python int: nothing reads a value on the host.
+* The target count's all-reduce over DP x CP is issued inside the step
+  too, from the static labels: the capture records it like any other NCCL
+  collective, and the replay overlaps it with the forward as the eager step
+  does.
+
 What stays outside the graph is everything that changes between steps in ways
 a frozen recording cannot follow: the learning rate (a Python float), the data
 loader, the gradient all-reduce across data-parallel ranks, clipping and the
@@ -61,39 +77,40 @@ from model.nvtx import nvtx_range
 class GraphedForwardBackward:
     """Run ``warmup_steps`` eager steps, capture the next, replay all later ones.
 
-    Call it once per training step with that step's batch; it returns the loss.
-    The gradients are left in ``param.grad`` exactly as ``loss.backward()``
-    would leave them, so whatever runs after (gradient sync, clipping,
-    optimizer) is unchanged.
+    ``step(*inputs)`` runs the forward and the loss and returns
+    ``(loss, *outputs)``; the wrapper adds autocast and the backward. Call the
+    wrapper once per training step with that step's input tensors (always
+    the same shapes); it returns ``(loss, *outputs)``, which once captured
+    are the graph's static outputs, overwritten by every replay. The
+    gradients are left in ``param.grad`` exactly as ``loss.backward()`` would
+    leave them, so whatever runs after (gradient sync, clipping, optimizer)
+    is unchanged.
     """
 
     def __init__(
         self,
-        model: torch.nn.Module,
-        loss_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+        step: Callable[..., tuple[torch.Tensor, ...]],
         *,
         amp_dtype: torch.dtype,
         amp_enabled: bool,
         warmup_steps: int,
     ) -> None:
-        self.model = model
-        self.loss_fn = loss_fn
+        self.step = step
         self.amp_dtype = amp_dtype
         self.amp_enabled = amp_enabled
         self.warmup_steps = warmup_steps
         self.graph: torch.cuda.CUDAGraph | None = None
         self._eager_steps_done = 0
         self._side_stream = torch.cuda.Stream()
-        self.static_input_ids: torch.Tensor | None = None
-        self.static_labels: torch.Tensor | None = None
-        self.static_loss: torch.Tensor | None = None
+        self.static_inputs: tuple[torch.Tensor, ...] = ()
+        self.static_outputs: tuple[torch.Tensor, ...] = ()
         self._static_aux_losses: list[torch.Tensor] = []
 
     @property
     def captured(self) -> bool:
         return self.graph is not None
 
-    def _forward_backward(self, input_ids: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+    def _forward_backward(self, *inputs: torch.Tensor) -> tuple[torch.Tensor, ...]:
         # cache_enabled=False: autocast's weight-cast cache is freed when the
         # context exits, which would leave the graph reading freed memory. It is
         # also off for the warmup steps so torch.compile's guards see the same
@@ -103,21 +120,20 @@ class GraphedForwardBackward:
             device_type="cuda", dtype=self.amp_dtype, enabled=self.amp_enabled,
             cache_enabled=False,
         ):
-            logits = self.model(input_ids)
-            loss = self.loss_fn(logits, labels)
-        loss.backward()
-        return loss
+            outputs = tuple(self.step(*inputs))
+        outputs[0].backward()
+        return outputs
 
-    def __call__(self, input_ids: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+    def __call__(self, *inputs: torch.Tensor) -> tuple[torch.Tensor, ...]:
         if self.graph is not None:
-            return self._replay(input_ids, labels)
+            return self._replay(inputs)
         if self._eager_steps_done < self.warmup_steps:
             self._eager_steps_done += 1
-            return self._warmup(input_ids, labels)
-        self._capture(input_ids, labels)
-        return self._replay(input_ids, labels)
+            return self._warmup(inputs)
+        self._capture(inputs)
+        return self._replay(inputs)
 
-    def _warmup(self, input_ids: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+    def _warmup(self, inputs: tuple[torch.Tensor, ...]) -> tuple[torch.Tensor, ...]:
         """An ordinary eager step, on the side stream the PyTorch docs prescribe.
 
         These steps are what makes capture possible at all: they compile the
@@ -129,13 +145,12 @@ class GraphedForwardBackward:
         stream = self._side_stream
         stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(stream), nvtx_range("graph-warmup"):
-            loss = self._forward_backward(input_ids, labels)
+            outputs = self._forward_backward(*inputs)
         torch.cuda.current_stream().wait_stream(stream)
-        return loss
+        return outputs
 
-    def _capture(self, input_ids: torch.Tensor, labels: torch.Tensor) -> None:
-        self.static_input_ids = input_ids.clone()
-        self.static_labels = labels.clone()
+    def _capture(self, inputs: tuple[torch.Tensor, ...]) -> None:
+        self.static_inputs = tuple(t.clone() for t in inputs)
         # The caller has just reset every .grad to None (or, for impls whose
         # buckets own the gradients, zeroed the buckets in place). In the first
         # case AccumulateGrad allocates each gradient inside the capture, so the
@@ -144,17 +159,17 @@ class GraphedForwardBackward:
         # keeps zeroing between replays.
         self.graph = torch.cuda.CUDAGraph()
         with nvtx_range("graph-capture"), torch.cuda.graph(self.graph):
-            self.static_loss = self._forward_backward(self.static_input_ids, self.static_labels)
+            self.static_outputs = self._forward_backward(*self.static_inputs)
         # The routers appended their aux losses while being captured. Those
         # tensors are graph outputs too: keep them and re-log them after every
         # replay, when they hold that replay's values.
         self._static_aux_losses = collect_aux_losses_for_logging()
 
-    def _replay(self, input_ids: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+    def _replay(self, inputs: tuple[torch.Tensor, ...]) -> tuple[torch.Tensor, ...]:
         with nvtx_range("graph-replay"):
-            self.static_input_ids.copy_(input_ids)
-            self.static_labels.copy_(labels)
+            for static, new in zip(self.static_inputs, inputs, strict=True):
+                static.copy_(new)
             self.graph.replay()
         for aux_loss in self._static_aux_losses:
             save_aux_loss_for_logging(aux_loss)
-        return self.static_loss
+        return self.static_outputs
