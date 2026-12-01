@@ -461,8 +461,6 @@ def _check_packed_sequence_args(args: argparse.Namespace) -> None:
         )
     if args.pipeline_model_parallel_size > 1:
         problems.append("pipeline parallelism is not supported")
-    if args.num_moe_experts is not None:
-        problems.append("MoE is not supported yet")
     if args.cuda_graph:
         problems.append("--cuda-graph is not supported yet")
     if args.attention_backend == "sdpa" and args.dropout > 0:

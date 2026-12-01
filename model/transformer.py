@@ -172,7 +172,9 @@ class Transformer(nn.Module):
 
         With ``packed_seq_params`` every row holds several documents, which
         stay independent: RoPE rotates by the per-document ``position_ids``,
-        and attention stays inside each document.
+        and attention stays inside each document. Tokens equal to
+        ``pad_token_id`` are padding, which the MoE router leaves out of its
+        losses.
         """
         batch, seq_len = input_ids.shape
         device = input_ids.device
@@ -230,9 +232,18 @@ class Transformer(nn.Module):
                 key_padding = key_padding.masked_fill(key_padding.bool(), float("-inf"))
                 attn_mask = attn_mask + key_padding
 
+        # A packed batch's padding has its own token id; the MoE router keeps
+        # it out of its losses. Unpacked, pad_token_id is EOS, a real token.
+        padding_mask = None
+        if packed_seq_params is not None and self.config.num_moe_experts is not None:
+            padding_mask = input_ids == self.config.pad_token_id
+
         for i, block in enumerate(self.blocks):
             with nvtx_range(f"layer {self.layer_offset + i}"):
-                x = block(x, cos=cos, sin=sin, attn_mask=attn_mask, packed_seq_params=packed_seq_params)
+                x = block(
+                    x, cos=cos, sin=sin, attn_mask=attn_mask,
+                    packed_seq_params=packed_seq_params, padding_mask=padding_mask,
+                )
 
         if not self.post_process:
             # Hand the hidden state to the next pipeline stage.

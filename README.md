@@ -98,7 +98,7 @@ how it will be checked.
 | [2](#phase-2--the-packed-model-at-cp--1) | The model consumes packed batches at CP = 1, with TP, SP and DP: `PackedSeqParams`, RoPE from positions, document-masked `math` and varlen `sdpa` attention, a global per-token loss | ✅ done |
 | [3](#phase-3--per-document-zigzag-and-all_gather) | Context parallelism: every document split in zigzag order; `all_gather` attention with a document mask, as the reference | ✅ done |
 | [4](#phase-4--per-document-ring-attention-p2p) | `p2p` ring attention with chapter 8's block rules applied per document, in `math` and fused form | ✅ done |
-| [5](#phase-5--moe-under-packing) | MoE under packing: padding tokens, capacity and the router statistics | planned |
+| [5](#phase-5--moe-under-packing) | MoE under packing: padding routed but kept out of the aux and z-losses, the router statistics over the whole batch | ✅ done |
 | [6](#phase-6--cuda-graphs) | `--cuda-graph` with packed inputs | planned |
 | [7](#phase-7--benchmarks) | Packed against unpacked: attention work saved, throughput, long sequences with many documents | planned |
 | [8](#phase-8--documentation) | Final pass over this README | planned |
@@ -150,7 +150,7 @@ dimension, with one `cu_seqlens` covering every document of every sequence.
 | RoPE | Ignores `position_ids` and recomputes every token's position from `cu_seqlens_padded`, including the per-document zigzag offsets under CP | `core/models/common/embeddings/rope_utils.py` (`_apply_rotary_pos_emb_thd`) |
 | Attention | TE's `DotProductAttention` with `qkv_format="thd"` and a `padding_causal` mask. Under CP its ring (`AttnFuncWithCPAndKVP2P`) applies chapter 8's three block rules to every document at once, with `thd_read_half_tensor`, `thd_out_correction` and `thd_grad_correction` | `core/extensions/transformer_engine.py`, TE |
 | Loss | `loss_func` returns `sum(loss · mask)` and the token count. With `--calculate-per-token-loss`, required for packing, DDP skips its `1/dp` scaling, and `finalize_model_grads` all-reduces the token count over DP × CP and multiplies every gradient by `1 / num_tokens` | `pipeline_parallel/schedules.py`, `distributed/finalize_model_grads.py` |
-| MoE | The router multiplies the aux and z-losses by their token counts in advance, so the finalize division cancels for them. Padding tokens are routed like any other | `transformer/moe/router.py` |
+| MoE | The router multiplies the aux and z-losses by their token counts in advance, so the finalize division cancels for them. Given a `padding_mask`, padding tokens are still routed (except by the dropless HybridEP dispatcher) but are left out of both losses | `transformer/moe/router.py` |
 | CUDA graphs | RL packing pads `cu_seqlens` to a fixed length by repeating the last boundary, which adds zero-length "ghost" documents, and uses a constant `max_seqlen` | `rl/sequence_packing_utils.py`, `transformer/cuda_graphs.py` |
 
 ### Same as Megatron, and different
@@ -306,8 +306,8 @@ Packing adds no RNG stream, but three things matter:
 * **SP** needs nothing new: it still splits the rank's `S/cp` tokens across
   TP.
 * **MoE:** padding tokens are routed and count against expert capacity, as
-  in Megatron's SFT path. Phase 5 decides whether that is documented or
-  masked.
+  with Megatron's all-gather and all-to-all dispatchers, but the aux loss
+  and z-loss see real tokens only ([phase 5](#phase-5--moe-under-packing)).
 * **Checkpoints:** packed mode has one more vocabulary row (the padding
   token), so packed and unpacked checkpoints do not load into each other.
 
@@ -1383,10 +1383,222 @@ long sequences.
 
 ## Phase 5 — MoE under packing
 
-*Planned.* Padding tokens are routed like real ones and take expert
-capacity. This phase measures how much that matters on wikitext, and checks
-the router's load-balancing statistics and the aux-loss scale under the
-per-token loss.
+`--num-moe-experts` now works with `--packed-sequences`, with both
+dispatchers, under TP, SP, CP (`all_gather` and `p2p`), DP and EP. Padding
+tokens are still routed, as with Megatron's all-gather and all-to-all
+dispatchers, but the load-balancing (aux) loss and the z-loss count real
+tokens only. The packed model's gradients, and its logged aux loss, match a
+per-document reference whose router losses are computed once over the whole
+batch.
+
+```bash
+torchrun --standalone --nproc-per-node 4 -m train.train \
+    --packed-sequences --dropout 0 --num-moe-experts 4 --context-parallel-size 2 \
+    [--moe-token-dispatcher-type alltoall --expert-model-parallel-size 4]
+```
+
+What changed, by file:
+
+| File | Change |
+| --- | --- |
+| [`model/transformer.py`](model/transformer.py) | In packed mode with MoE, `padding_mask = input_ids == pad_token_id`, passed to every block |
+| [`model/transformer_block.py`](model/transformer_block.py) | Hands the mask to the MoE layer |
+| [`model/moe/moe_layer.py`](model/moe/moe_layer.py) | Hands the mask to the router: whole under the all-gather dispatcher, this TP rank's shard under the all-to-all one |
+| [`model/moe/router.py`](model/moe/router.py) | Aux loss and z-loss over real tokens; the z-loss divides by the stats group's real-token count |
+| [`model/moe/moe_utils.py`](model/moe/moe_utils.py) | `valid` masks for `compute_aux_loss_scores`, `z_loss_func` and the compiled `route` |
+| [`train/train.py`](train/train.py) | The MoE refusal removed |
+| [`tools/check_packed_sequences.py`](tools/check_packed_sequences.py) | MoE flags, padding in the batch, the whole-batch router losses in the reference, pinned routing, the `padding` and `zmean` controls |
+
+### Padding is routed, but does not vote
+
+Under packing every document is padded to the pad multiple with the
+padding token of [phase 1](#a-separate-padding-token). Those tokens go
+through the whole model. Their targets are `IGNORE_INDEX`, so the
+cross-entropy ignores them. But the router sees them like any other token,
+and two things follow:
+
+* **Routing and capacity.** A padding token picks its top-k experts and
+  takes their slots. Dropless, that only costs compute. With
+  `--moe-expert-capacity-factor`, it can push a real token past an expert's
+  capacity. On wikitext at `S = 256`, padding is 1.45% of all tokens at pad
+  multiple 4 and 3.48% at 8
+  ([phase 1](#the-pad-multiple)). That is also its share of the routed
+  slots, since every token takes `topk` of them.
+* **The router's losses.** The aux loss measures how evenly the batch's
+  tokens spread over the experts, and the z-loss keeps the logits small.
+  Padding is not data. A batch whose padding all lands on one expert is not
+  unbalanced in any sense that matters, and padding's logits are not worth
+  regularizing.
+
+Megatron leaves the routing alone and fixes the losses. With a
+`padding_mask`, `TopKRouter` zeroes padding's scores and selections in the
+aux loss, counts only real tokens in its `T`, and averages the z-loss over
+real tokens. Only the dropless HybridEP dispatcher also drops padding rows
+from dispatch. This phase does the same for the all-gather and all-to-all
+dispatchers: padding is routed and keeps its capacity, and the losses see
+real tokens only.
+
+**The mask.** The padding token id appears only as padding: the dataset
+replaces it nowhere else, and unpacked runs never produce it (there,
+`pad_token_id` is EOS, a real token). So the `Transformer` reads the mask
+straight off its `input_ids`, `(B, S/cp)` on each CP rank, with no new
+dataset field. Under the all-gather dispatcher the router sees all of the
+rank's tokens, gathered back over SP. Under the all-to-all dispatcher with
+TP it routes only its own SP shard, so `MoELayer` cuts the mask the way
+the SP scatter cut the tokens: `chunk(tp, dim=1)[tp_rank]`.
+
+### The aux loss over real tokens
+
+Chapter 8's aux loss already spans the router's **stats group**: CP under
+context parallelism, TP when the all-to-all dispatcher partitions the
+sequence, or both. Every rank all-reduces its per-expert selection counts
+and summed probabilities over that group, so the loss is the sequence's,
+not the rank's. Packing changes only what is counted:
+
+```
+scores_t = softmax(logits_t) · valid_t        selections_t = topk_map_t ∧ valid_t
+counts   = Σ_group Σ_t selections_t            T = Σ_e counts_e / topk
+aux      = E · coeff / (topk · T²) · Σ_e counts_e · Σ_t scores_t,e
+```
+
+Every real token selects exactly `topk` experts, so `T`, the group's
+real-token count, comes off the counts that are already all-reduced, with
+no new collective. Megatron computes the same thing
+(`num_valid_tokens = routing_map.sum() // topk`).
+
+### The z-loss: one mean, not a mean of means
+
+Each rank computes the z-loss over its own logits. Chapter 8 weights each
+rank's mean by `1 / group size`, which is the group's mean only when every
+rank holds the same number of tokens. That holds unpacked, but it does not
+hold for real tokens once padding is masked: the padding sits at document
+ends, so the CP chunks of one row, and the SP shards under the all-to-all
+dispatcher, hold different numbers of real tokens.
+
+Megatron keeps the `1 / group size` weighting with the padding masked, so
+its z-loss is a mean of per-rank means. Here each rank divides its sum by
+the **group's** real-token count, which one more scalar all-reduce provides:
+
+```
+z_r    = coeff · Σ_{real t on r} logsumexp(logits_t)²  /  Σ_group (real tokens)
+```
+
+The ranks' terms then add up to exactly the mean over the group's real
+tokens, whatever the split. With no stats group (CP 1, and no
+sequence-partitioned routing) the two forms are the same. The difference
+under CP is small, but the checker sees it (the `zmean` control below).
+
+**The scale.** Both losses still go through `MoEAuxLossAutoScaler` with
+chapter 8's backward scale of `cp`, set by the trainer. Phase 2's
+per-token loss is folded into the cross-entropy, and the gradient sync
+still divides by `dp · cp`, so a side loss attached with scale `cp` ends
+up averaged over DP, as before. Megatron instead multiplies both losses by
+their token counts so that `finalize_model_grads`' division by `N` cancels
+for them ([Loss and gradient sync](#loss-and-gradient-sync)). Nothing of
+that is needed here.
+
+**The compiled router** (`--moe-compile-routing`, CP 1 only, as in
+chapter 8) takes the same mask. It only runs without a stats group, where
+the local count is already the group's.
+
+### Checking it
+
+[`tools/check_packed_sequences.py`](tools/check_packed_sequences.py) with
+`--num-moe-experts` adds an MoE layer to every block and padding to the
+batch. Every document ends in 0 to 3 padding tokens (never all of it),
+drawn from a separate generator so the non-MoE batch is unchanged. Their
+targets, and the target of the token before them, are `IGNORE_INDEX`.
+
+**The reference** still runs every document alone, but the router's
+losses belong to the whole batch, not to a document. So a forward hook
+keeps every router's inputs across the per-document calls. After the last
+document, each router computes the aux loss and the z-loss once, over all
+of the replica's real tokens. It uses the reference router's own stats
+group, which is TP under the sequence-partitioned all-to-all dispatcher.
+Both losses are sums over tokens, so the order of the documents does not
+matter. They enter the reference loss divided by `dp`, as the trainer
+averages them, and the per-layer logged aux values are compared too. The
+reference's own routers run with coefficient 0, so they add nothing
+themselves.
+
+**Pinned routing.** Top-k is discontinuous: a token whose two best logits
+nearly tie can pick a different expert in bf16 than in fp32, which moves
+its gradients far more than rounding does. As in chapter 8's checker,
+`_PinnedTopK` records every top-k choice in the fp32 pass and replays
+it in the bf16 pass, separately for the reference and the packed model.
+`--no-pin-routing` turns that off. The check then still passes at DP 2,
+but bf16 errors grow from 1.3e-2 to 4.2e-2.
+
+**Expert parallelism** is not in this checker. The reference would need
+its own all-to-all and per-rank gradient corrections. EP is covered by
+chapter 8's checker and by the training runs below.
+
+Results on H100s, 4 experts, top-2, aux coefficient 0.1, z coefficient
+0.01, `S = 64`, 4 rows per DP rank. Every layout passed:
+
+| Layout | Dispatcher | Backend | fp32 worst error | bf16 error vs the reference's |
+| --- | --- | --- | --- | --- |
+| DP 2 | all-gather | `math` | 6.6e-7 | 1.01× |
+| CP 2 × DP 2, `all_gather` | all-gather | `math` | 6.5e-7 | 1.20× |
+| CP 2 × DP 2, `p2p` | all-gather | `math` | 1.1e-6 | 1.21× |
+| CP 2 × DP 2, `all_gather`, each of the six grad-sync impls | all-gather | `math` | | passed |
+| CP 2 × DP 2, `all_gather` | all-to-all | `sdpa` | 1.3e-6 | 1.20× |
+| CP 4, `p2p` | all-gather | `math` | 8.5e-7 | 1.16× |
+| TP 2 + SP × DP 2 | all-gather | `math` | 7.0e-7 | 1.15× |
+| TP 2 + SP × DP 2 | all-to-all (sequence-partitioned) | `math` | 6.8e-7 | 1.14× |
+| CP 2 × TP 2 + SP, `all_gather` | all-to-all (sequence-partitioned) | `math` | 6.8e-7 | 1.11× |
+| CP 2 × TP 2 + SP, `p2p` | all-gather | `sdpa` | 1.0e-6 | 1.28× |
+
+The logged aux loss matches as well, for example 6.9e-5 bf16 error at
+DP 2, the same as the reference's own. Without MoE the checker still
+passes at DP 2, CP 2 `p2p` and CP 2 × TP 2 + SP, and chapter 8's checker
+still passes with MoE: all-gather, all-to-all at EP 4, and all-to-all
+under TP 2 + SP.
+
+**Negative controls:**
+
+| `--break` | What it does | Result |
+| --- | --- | --- |
+| `padding` | The router ignores the mask, so padding counts in both losses | fails at DP 2 already: router weight gradient error 4.6e-2, logged aux 9e-4 to 1.9e-3; 6.6e-2 at CP 2 |
+| `zmean` | Megatron's z-loss: each rank's mean over its real tokens, divided by the group size | fails under CP 2 (router gradients 3.1e-3, every upstream gradient ~8e-4) and under TP 2 + SP with the all-to-all dispatcher (2.4e-3); passes at DP 2, where there is no group, as it should |
+
+### Training runs
+
+200 steps on wikitext, the phase 4 settings plus 4 experts (top-2, the
+default aux and z coefficients), `sdpa`, `--packed-seq-pad-multiple 8`.
+Loss every 40 steps; runs in one column share data order and
+initialization:
+
+| Step | CP 2 `p2p` | CP 4 `p2p` | TP 2 + SP, all-to-all, CP 1 | TP 2 + SP, all-to-all, CP 2 | CP 2 × DP 2, all-gather | CP 2 × DP 2, all-to-all, EP 4 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 40 | 10.2694 | 10.2695 | 10.3755 | 10.3755 | 10.2356 | 10.2394 |
+| 80 | 8.7537 | 8.7532 | 8.9104 | 8.9105 | 8.6676 | 8.6687 |
+| 120 | 7.3134 | 7.3135 | 7.3942 | 7.3943 | 7.2495 | 7.2506 |
+| 160 | 7.0056 | 7.0052 | 7.0444 | 7.0445 | 6.9406 | 6.9422 |
+| 200 | 6.9592 | 6.9595 | 7.0024 | 7.0038 | 6.8524 | 6.8542 |
+
+CP 2 and CP 4 agree to 5e-4, and the sequence-partitioned all-to-all
+router agrees with itself at CP 1 and CP 2 to 1.4e-3, with routing in bf16
+and every routing flip compounding over 200 steps. The all-gather dispatcher
+under TP 2 + SP agrees across CP the same way (10.3711 and 10.3710 at step
+40, 7.0025 and 7.0045 at step 200). EP 4 with the all-to-all dispatcher
+tracks the all-gather run to 2e-3. The two dispatchers are not quite the
+same model, since only the all-gather experts have an fc2 bias by default.
+The logged aux loss settles near 1.00, its value for perfectly even
+routing, in every run.
+
+Each column of the table is its own curve, as in earlier phases: TP 2
+shards its initialization differently from TP 1 (phase 3: 10.76 against
+10.69 at step 20, unpacked as well), and DP 2 is a different global batch.
+On one GPU, eager and compiled routing give 10.2823 and 10.2821 at step 40,
+and 6.9044 and 6.9035 at step 200. One GPU is again off the multi-GPU
+curve, because of chapter 8's loader ([phase 4](#training-runs-2)).
+
+**Throughput** with MoE, global tokens per second at step 200, as a
+sanity check: CP 2 × DP 2 126k with either dispatcher, CP 2 `p2p` 63k,
+CP 4 `p2p` 51k, CP 2 × TP 2 + SP 49k, one GPU 91k (eager) and 92k
+(compiled). At this size the MoE layers dominate. Phase 7 measures
+packing's own cost.
 
 ---
 

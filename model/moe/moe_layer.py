@@ -117,12 +117,20 @@ class MoELayer(nn.Module):
         probs = probs + (probs_src - probs).detach()
         return probs, routing_map
 
-    def _forward_alltoall(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def _forward_alltoall(
+        self, hidden_states: torch.Tensor, padding_mask: torch.Tensor | None
+    ) -> torch.Tensor:
         """Route this rank's tokens, send them to their experts, bring them back."""
         shape = hidden_states.shape
         tokens = hidden_states.reshape(-1, shape[-1])
+        if padding_mask is not None and self.config.sequence_parallel_enabled:
+            # This TP rank's sequence shard, as the SP scatter cut it.
+            tp = mpu.get_tensor_model_parallel_world_size()
+            padding_mask = padding_mask.chunk(tp, dim=1)[mpu.get_tensor_model_parallel_rank()]
         with nvtx_range("router"):
-            probs, routing_map = self.router(tokens)
+            probs, routing_map = self.router(
+                tokens, None if padding_mask is None else padding_mask.reshape(-1)
+            )
         with nvtx_range("dispatch"):
             dispatched, tokens_per_expert, permuted_probs = self.token_dispatcher.dispatch(
                 tokens, probs, routing_map
@@ -133,9 +141,16 @@ class MoELayer(nn.Module):
             output = self.token_dispatcher.combine(expert_output)
         return output.reshape(shape)
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, hidden_states: torch.Tensor, padding_mask: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """``padding_mask``: ``(batch, seq)`` bool over this CP rank's tokens, before the SP split.
+
+        ``True`` marks the padding of a packed batch, which the router keeps
+        out of its losses (see :meth:`TopKRouter.forward`).
+        """
         if self.config.moe_token_dispatcher_type == "alltoall":
-            return self._forward_alltoall(hidden_states)
+            return self._forward_alltoall(hidden_states, padding_mask)
         sequence_parallel = self.config.sequence_parallel_enabled
 
         # --- All-gather dispatcher (sequence parallelism) -------------------- #
@@ -160,7 +175,9 @@ class MoELayer(nn.Module):
         tokens = hidden_states.reshape(-1, d_model)
 
         with nvtx_range("router"):
-            probs, routing_map = self.router(tokens)
+            probs, routing_map = self.router(
+                tokens, None if padding_mask is None else padding_mask.reshape(-1)
+            )
         with nvtx_range("routing-sync"):
             probs, routing_map = self._sync_routing_across_tp(probs, routing_map)
         with nvtx_range("dispatch"):

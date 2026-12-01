@@ -130,12 +130,15 @@ def apply_router_token_dropping(
 
 
 def compute_aux_loss_scores(
-    logits: torch.Tensor, topk: int, score_function: str
+    logits: torch.Tensor, topk: int, score_function: str, valid: torch.Tensor | None = None
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Dense per-token expert scores + selection mask used for the aux loss.
 
     The aux loss uses the probability mass assigned to *every* expert (not just
-    the top-k combine weights), so we recompute a dense score here.
+    the top-k combine weights), so we recompute a dense score here. With
+    ``valid`` (``(num_tokens,)`` bool, ``False`` for padding) the padding
+    tokens' scores and selections are zeroed, so the loss sees only real
+    tokens (Megatron's ``padding_mask``).
     """
     if score_function == "softmax":
         scores = torch.softmax(logits, dim=-1, dtype=torch.float32)
@@ -143,6 +146,9 @@ def compute_aux_loss_scores(
         scores = torch.sigmoid(logits.float())
     _, top_indices = torch.topk(logits, k=topk, dim=1)
     routing_map = torch.zeros_like(logits, dtype=torch.int).scatter(1, top_indices, 1).bool()
+    if valid is not None:
+        scores = scores * valid.unsqueeze(-1)
+        routing_map = routing_map & valid.unsqueeze(-1)
     return scores, routing_map
 
 
@@ -165,23 +171,38 @@ def switch_load_balancing_loss_func(
         probs: ``(num_tokens, num_experts)`` dense router probabilities.
         tokens_per_expert: ``(num_experts,)`` token counts (``f_i`` numerator).
         total_num_tokens: number of tokens (``T``); ``f_i = tokens_i / (T*topk)``.
+            A tensor when it is counted on the device (the real tokens of a
+            packed batch).
         topk: experts per token.
         num_experts: ``E``.
         moe_aux_loss_coeff: scaling coefficient.
     """
     aggregated_probs_per_expert = probs.sum(dim=0)
+    if isinstance(total_num_tokens, torch.Tensor):
+        total_num_tokens = total_num_tokens.clamp_min(1)
     scale = num_experts * moe_aux_loss_coeff / (topk * total_num_tokens * total_num_tokens)
     aux_loss = torch.sum(aggregated_probs_per_expert * tokens_per_expert) * scale
     return aux_loss
 
 
-def z_loss_func(logits: torch.Tensor, z_loss_coeff: float) -> torch.Tensor:
+def z_loss_func(
+    logits: torch.Tensor,
+    z_loss_coeff: float,
+    valid: torch.Tensor | None = None,
+    num_valid: torch.Tensor | None = None,
+) -> torch.Tensor:
     """Router z-loss (ST-MoE, https://arxiv.org/abs/2202.08906).
 
     Penalizes large logits (``mean(logsumexp(logits)^2)``) to keep routing
-    numerically stable.
+    numerically stable. With ``valid``, the mean is over the real tokens only:
+    their sum divided by ``num_valid`` (this rank's real tokens by default).
     """
-    return torch.mean(torch.square(torch.logsumexp(logits, dim=-1))) * z_loss_coeff
+    z = torch.square(torch.logsumexp(logits, dim=-1))
+    if valid is None:
+        return torch.mean(z) * z_loss_coeff
+    if num_valid is None:
+        num_valid = valid.sum()
+    return (z * valid).sum() / num_valid.clamp_min(1) * z_loss_coeff
 
 
 class MoEAuxLossAutoScaler(torch.autograd.Function):
@@ -321,11 +342,13 @@ def route(
     capacity: int | None = None,
     drop_policy: str = "probs",
     pad_to_capacity: bool = False,
+    valid: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     """Gate, top-k and both load-balancing losses as one side-effect-free graph.
 
     With a ``capacity``, tokens are dropped (and padded) after the top-k, as in
     :func:`apply_router_token_dropping`; the losses see the routing before it.
+    With ``valid`` (``False`` for padding) both losses see only real tokens.
     Pass a coefficient of 0 to skip that loss (e.g. in eval). Returns
     ``(probs, routing_map, side_loss, aux_loss_unscaled)``: ``side_loss`` is the
     sum of the enabled losses, to be attached to ``probs`` with
@@ -346,11 +369,11 @@ def route(
     side_loss = None
     aux_loss_unscaled = None
     if aux_loss_coeff > 0:
-        scores, aux_routing_map = compute_aux_loss_scores(logits, topk, score_function)
+        scores, aux_routing_map = compute_aux_loss_scores(logits, topk, score_function, valid)
         aux_loss = switch_load_balancing_loss_func(
             probs=scores,
             tokens_per_expert=aux_routing_map.sum(dim=0),
-            total_num_tokens=logits.shape[0],
+            total_num_tokens=logits.shape[0] if valid is None else valid.sum(),
             topk=topk,
             num_experts=logits.shape[1],
             moe_aux_loss_coeff=aux_loss_coeff,
@@ -358,7 +381,7 @@ def route(
         side_loss = aux_loss
         aux_loss_unscaled = (aux_loss / aux_loss_coeff).detach()
     if z_loss_coeff > 0:
-        z_loss = z_loss_func(logits, z_loss_coeff)
+        z_loss = z_loss_func(logits, z_loss_coeff, valid)
         side_loss = z_loss if side_loss is None else side_loss + z_loss
     return probs, routing_map, side_loss, aux_loss_unscaled
 

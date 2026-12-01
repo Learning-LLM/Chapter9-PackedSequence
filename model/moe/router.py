@@ -130,17 +130,29 @@ class TopKRouter(nn.Module):
         """Router logits, computed in fp32 regardless of the activation dtype."""
         return F.linear(x.float(), self.weight.float())
 
-    def _apply_z_loss(self, logits: torch.Tensor) -> torch.Tensor:
+    def _apply_z_loss(self, logits: torch.Tensor, valid: torch.Tensor | None) -> torch.Tensor:
         if self.z_loss_coeff is not None and self.z_loss_coeff > 0 and self.training:
-            # This rank's mean over its tokens, as its share of the mean over
-            # the whole sequence.
-            coeff = self.z_loss_coeff / self.stats_group_size
-            z_loss = z_loss_func(logits, coeff)
+            if valid is None:
+                # This rank's mean over its tokens, as its share of the mean over
+                # the whole sequence.
+                z_loss = z_loss_func(logits, self.z_loss_coeff / self.stats_group_size)
+            else:
+                # The ranks hold different numbers of real tokens, so a mean of
+                # their means is not the mean: divide this rank's sum by the
+                # group's count instead.
+                num_valid = valid.sum().float()
+                if self.stats_group is not None:
+                    dist.all_reduce(num_valid, group=self.stats_group)
+                z_loss = z_loss_func(logits, self.z_loss_coeff, valid, num_valid)
             logits = MoEAuxLossAutoScaler.apply(logits, z_loss)
         return logits
 
     def _apply_aux_loss(
-        self, probs: torch.Tensor, logits: torch.Tensor, routing_map: torch.Tensor
+        self,
+        probs: torch.Tensor,
+        logits: torch.Tensor,
+        routing_map: torch.Tensor,
+        valid: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Attach the load-balancing loss's gradient to ``probs``.
 
@@ -148,12 +160,17 @@ class TopKRouter(nn.Module):
         outputs, so it is on the path to the model output. Routing the aux-loss
         gradient through it (via the autoscaler) means the aux loss trains the
         gate during the ordinary backward pass.
+
+        With ``valid`` (``False`` for padding) only real tokens count: their
+        scores and selections, and their number, which is then read off the
+        all-reduced counts (every real token selects ``topk`` experts), so no
+        extra all-reduce is needed.
         """
         if not (self.training and self.aux_loss_coeff > 0):
             return probs
 
         scores, aux_routing_map = compute_aux_loss_scores(
-            logits, self.topk, self.score_function
+            logits, self.topk, self.score_function, valid
         )
         tokens_per_expert = aux_routing_map.sum(dim=0)
         num_tokens = logits.shape[0]
@@ -166,6 +183,8 @@ class TopKRouter(nn.Module):
             tokens_per_expert = stats[: self.num_experts]
             sequence_probs = stats[self.num_experts :].unsqueeze(0)
             num_tokens = num_tokens * self.stats_group_size
+        if valid is not None:
+            num_tokens = tokens_per_expert.sum() / self.topk
         aux_loss = switch_load_balancing_loss_func(
             probs=scores,
             tokens_per_expert=tokens_per_expert,
@@ -192,7 +211,9 @@ class TopKRouter(nn.Module):
         probs = MoEAuxLossAutoScaler.apply(probs, aux_loss)
         return probs
 
-    def _forward_compiled(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def _forward_compiled(
+        self, x: torch.Tensor, valid: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """Same routing as the eager path, traced into one fused graph."""
         aux_coeff = self.aux_loss_coeff if self.training else 0.0
         z_coeff = (self.z_loss_coeff or 0.0) if self.training else 0.0
@@ -208,6 +229,7 @@ class TopKRouter(nn.Module):
                 self.capacity(x.shape[0]),
                 self.config.moe_token_drop_policy,
                 self.config.moe_pad_expert_input_to_capacity,
+                valid,
             )
         if aux_loss_unscaled is not None:
             save_aux_loss_for_logging(aux_loss_unscaled)
@@ -215,18 +237,25 @@ class TopKRouter(nn.Module):
             probs = MoEAuxLossAutoScaler.apply(probs, side_loss)
         return probs, routing_map
 
-    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def forward(
+        self, x: torch.Tensor, padding_mask: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """Route a ``(num_tokens, d_model)`` batch of tokens.
 
         Returns ``(probs, routing_map)`` both shaped ``(num_tokens, num_experts)``:
         the sparse combine weights and the boolean expert-selection mask.
+
+        ``padding_mask`` (``(num_tokens,)``, ``True`` for padding) keeps the
+        padding of a packed batch out of the aux loss and the z-loss. Padding
+        is still routed, and takes expert capacity, as in Megatron.
         """
+        valid = None if padding_mask is None else ~padding_mask
         if self.config.moe_compile_routing:
-            return self._forward_compiled(x)
+            return self._forward_compiled(x, valid)
         with nvtx_range("gating"):
             logits = self.gating(x)
         with nvtx_range("z-loss"):
-            logits = self._apply_z_loss(logits)
+            logits = self._apply_z_loss(logits, valid)
         with nvtx_range("topk"):
             probs, routing_map = topk_routing_with_score_function(
                 logits,
@@ -239,5 +268,5 @@ class TopKRouter(nn.Module):
         # The aux loss recomputes its routing from the logits, so it sees every
         # token's choice, dropped or not (as in Megatron).
         with nvtx_range("aux-loss"):
-            probs = self._apply_aux_loss(probs, logits, routing_map)
+            probs = self._apply_aux_loss(probs, logits, routing_map, valid)
         return probs, routing_map

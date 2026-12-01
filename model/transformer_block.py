@@ -31,6 +31,7 @@ class TransformerBlock(nn.Module):
         # and output shape, so only the feed-forward sublayer changes.
         self.mlp = MoELayer(config) if is_moe else MLP(config.d_model, config.d_ff, dropout=config.dropout)
         self._mlp_nvtx_name = "moe-layer" if is_moe else "mlp"
+        self.is_moe = is_moe
 
     def forward(
         self,
@@ -39,11 +40,16 @@ class TransformerBlock(nn.Module):
         sin: torch.Tensor,
         attn_mask: torch.Tensor | None = None,
         packed_seq_params: PackedSeqParams | None = None,
+        padding_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        """``padding_mask``: the padding of a packed batch, for the MoE router (see :class:`MoELayer`)."""
         with nvtx_range("attention"):
             x = x + self.attn(
                 self.norm1(x), cos=cos, sin=sin, attn_mask=attn_mask, packed_seq_params=packed_seq_params
             )
         with nvtx_range(self._mlp_nvtx_name):
-            x = x + self.mlp(self.norm2(x))
+            if self.is_moe:
+                x = x + self.mlp(self.norm2(x), padding_mask)
+            else:
+                x = x + self.mlp(self.norm2(x))
         return x
